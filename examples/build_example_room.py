@@ -75,8 +75,14 @@ def build_example(out_dir: Path) -> Path:
     m.ceiling([(-25.0, -60.0), (0.0, -60.0), (0.0, 18.0), (-25.0, 18.0)], z=roof_z, layer="CEILING")
     m.ceiling([(0.0, -60.0), (25.0, -60.0), (25.0, 18.0), (0.0, 18.0)], z=roof_z, layer="CEILING")
 
-    # Stage prism inside the upstage bay
-    m.prism([(-20.0, 0.0), (20.0, 0.0), (20.0, 18.0), (-20.0, 18.0)], z_bottom=0.0, z_top=3.0, layer="STAGE")
+    # Stage prism inside the upstage bay (skip_sides=[2] omits the back face flush with y=+18 wall)
+    m.prism(
+        [(-20.0, 0.0), (20.0, 0.0), (20.0, 18.0), (-20.0, 18.0)],
+        z_bottom=0.0,
+        z_top=3.0,
+        layer="STAGE",
+        skip_sides=[2],
+    )
 
     # Audience seating area at floor level
     m.audience([(-22.0, -56.0), (22.0, -56.0), (22.0, -4.0), (-22.0, -4.0)], z=0.0, layer="AUDIENCE")

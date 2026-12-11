@@ -67,10 +67,20 @@ Write a short, reproducible `build_ease_model.py` script using `scripts/ease_cad
 #### Starter Template (`build_ease_model.py`)
 
 ```python
+import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+# Works if installed via `pip install -e .` OR directly from a skill checkout
+for candidate in [
+    os.environ.get("EASE_SKILL_DIR", ""),
+    str(Path.home() / ".claude/skills/ease-room-model/scripts"),
+    str(Path(__file__).resolve().parent / "scripts"),
+]:
+    if candidate and (Path(candidate) / "ease_cad.py").is_file():
+        sys.path.insert(0, candidate)
+        break
+
 from ease_cad import RoomModel
 
 m = RoomModel(units="ft")
@@ -95,9 +105,9 @@ m.walls_around(outline, z_bottom=0.0, z_top=roof_z, layer="WALLS", ridge_x=0.0)
 m.ceiling([(-25, -60), (0, -60), (0, 18), (-25, 18)], z=roof_z, layer="CEILING")
 m.ceiling([(0, -60), (25, -60), (25, 18), (0, 18)], z=roof_z, layer="CEILING")
 
-# Stage resting inside the upstage bay (y = 0 -> +18 ft, 3 ft high)
+# Stage resting inside the upstage bay (skip_sides=[2] omits the back face flush with y=+18 wall)
 stage_outline = [(-20, 0), (20, 0), (20, 18), (-20, 18)]
-m.prism(stage_outline, z_bottom=0.0, z_top=3.0, layer="STAGE")
+m.prism(stage_outline, z_bottom=0.0, z_top=3.0, layer="STAGE", skip_sides=[2])
 
 # Audience area at floor level (EASE adds ear height)
 m.audience([(-22, -56), (22, -56), (22, -4), (-22, -4)], z=0.0, layer="AUDIENCE")

@@ -77,3 +77,52 @@ def test_3dface_rejected(tmp_path: Path):
 
 def test_floor_and_glass_colors_are_distinct():
     assert layer_color("FLOOR") != layer_color("GLASS")
+
+
+def test_seam_crack_of_012_in_is_rejected(tmp_path: Path):
+    """A wall raised 0.01 ft (0.12 in) off the floor must fail QA as open edges."""
+    m = RoomModel(units="ft")
+    outline = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=10.0)
+    m.walls_around(outline, z_bottom=0.01, z_top=10.0)  # 0.12 in gap at floor
+    p = tmp_path / "crack.dxf"
+    m.save_dxf(p)
+
+    rep = check_model(p)
+    assert not rep.passed
+    assert rep.open_edges > 0
+
+
+def test_coplanar_glass_over_solid_wall_is_rejected(tmp_path: Path):
+    """Placing GLASS directly on top of a solid WALLS face must fail overlap detection."""
+    m = RoomModel(units="ft")
+    outline = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=10.0)
+    m.walls_around(outline, z_bottom=0.0, z_top=10.0)
+    # Duplicate coplanar glass overlapping right wall (x=10)
+    m.face([(10, -5, 2), (10, 5, 2), (10, 5, 8), (10, -5, 8)], layer="GLASS", normal=(-1, 0, 0))
+    p = tmp_path / "overlap.dxf"
+    m.save_dxf(p)
+
+    rep = check_model(p)
+    assert not rep.passed
+    assert rep.overlapping_faces >= 1
+
+
+def test_non_manifold_three_face_edge_is_rejected(tmp_path: Path):
+    """An edge shared by 3 faces must be flagged as non-manifold."""
+    m = RoomModel(units="ft")
+    outline = [(-10, -10), (10, -10), (10, 10), (-10, 10)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=10.0)
+    m.walls_around(outline, z_bottom=0.0, z_top=10.0)
+    # Add an extra internal baffle sharing the exact top/bottom edges of x=10 wall
+    m.wall((-10, -10), (10, -10), 0.0, 10.0, layer="WALLS", normal=(0, 1, 0))
+    p = tmp_path / "nonmanifold.dxf"
+    m.save_dxf(p)
+
+    rep = check_model(p)
+    assert not rep.passed
+    assert rep.non_manifold_edges > 0

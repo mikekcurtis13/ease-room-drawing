@@ -4,11 +4,13 @@ Checks:
   - Units ($INSUNITS == 1, inches)
   - Origin and bounding box in feet
   - Face count and per-layer breakdown
-  - 3DFACE count (must be 0)
-  - Non-planar faces
+  - 3DFACE count (must be 0) and warnings for unmerged MESH/INSERT/3DSOLID
+  - Non-planar faces (> 0.05 in)
+  - Coplanar overlapping structural faces (e.g. GLASS over WALLS without inset)
   - Open edges (watertight check for indoor rooms; skipped with --outdoor)
+  - Non-manifold edges shared by >2 faces
   - Flipped faces (inward normal consistency and signed volume direction)
-  - Enclosed volume (flagged unreliable if faces are flipped, approximate if
+  - Enclosed volume (flagged unreliable if faces are flipped/open, approximate if
     interior objects rest on room surfaces)
   - Generates a 4-view preview PNG with fixed, distinct layer colours
 
@@ -20,10 +22,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shutil
-import subprocess
 import sys
-import tempfile
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,13 +37,20 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 
-# Allow importing ease_cad when run as `python scripts/check_model.py`
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ease_cad import find_oda_converter
+from ease_cad import (
+    _is_convex_ccw_2d,
+    _newell_normal,
+    _plane_basis,
+    _signed_area_2d,
+    convert_dwg_to_temp_dxf,
+    triangulate_polygon_2d,
+)
 
 # Fixed, visually distinct preview colours per surface role
 LAYER_COLORS: Dict[str, str] = {
@@ -76,7 +83,7 @@ def layer_color(layer: str) -> str:
         return LAYER_COLORS[upper]
     if upper.startswith("AUDIENCE"):
         return LAYER_COLORS["AUDIENCE"]
-    idx = abs(hash(upper)) % len(FALLBACK_PALETTE)
+    idx = zlib.crc32(upper.encode("utf-8")) % len(FALLBACK_PALETTE)
     return FALLBACK_PALETTE[idx]
 
 
@@ -87,7 +94,7 @@ class ExtractedFace:
     layer: str
     vertices: List[Tuple[float, float, float]]  # inches
     triangles: List[Tuple[int, int, int]]       # indices into vertices
-    visible_edges: List[Tuple[int, int]]        # directed boundary half-edges
+    boundary_edges: List[Tuple[int, int]]       # directed outer/hole boundary half-edges
     normal: np.ndarray
     max_planarity_err_in: float
 
@@ -108,8 +115,10 @@ class QAReport:
     layer_counts: Dict[str, int]
     bbox_ft: Dict[str, Tuple[float, float]]
     non_planar_faces: int
+    overlapping_faces: int
     open_edges: int
     resting_contact_edges: int
+    non_manifold_edges: int
     flipped_edges: int
     inverted_shell: bool
     volume_ft3: Optional[float]
@@ -123,30 +132,8 @@ class QAReport:
         return len(self.errors) == 0
 
 
-def _convert_dwg_to_temp_dxf(dwg_path: Path) -> Tuple[Path, tempfile.TemporaryDirectory]:
-    oda = find_oda_converter()
-    if oda is None:
-        raise FileNotFoundError(
-            "Cannot read .dwg directly without ODA File Converter. "
-            "Pass the companion .dxf file or install ODA File Converter."
-        )
-    tmp = tempfile.TemporaryDirectory(prefix="ease_check_")
-    in_dir = Path(tmp.name) / "in"
-    out_dir = Path(tmp.name) / "out"
-    in_dir.mkdir()
-    out_dir.mkdir()
-    shutil.copy2(dwg_path, in_dir / dwg_path.name)
-    cmd = [str(oda), str(in_dir), str(out_dir), "ACAD2018", "DXF", "0", "1", "*.dwg"]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    dxf_out = out_dir / (dwg_path.stem + ".dxf")
-    if res.returncode != 0 or not dxf_out.is_file():
-        tmp.cleanup()
-        raise RuntimeError(f"ODA conversion to DXF failed: {res.stderr or res.stdout}")
-    return dxf_out, tmp
-
-
 def _extract_polyface(entity) -> Optional[ExtractedFace]:
-    """Extract vertices, triangles, visible boundary edges, normal, and planarity from a POLYLINE polyface."""
+    """Extract vertices, triangles, true boundary half-edges, normal, and planarity."""
     layer = entity.dxf.layer.upper()
     verts: List[Tuple[float, float, float]] = []
     face_records = []
@@ -167,34 +154,44 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
     if len(verts) < 3 or not face_records:
         return None
 
+    arr = np.asarray(verts, dtype=float)
     triangles: List[Tuple[int, int, int]] = []
-    visible_edges: List[Tuple[int, int]] = []
 
     for rec in face_records:
-        # Filter out trailing 0s
         nonzero = [idx for idx in rec if idx != 0]
         if len(nonzero) < 3:
             continue
-        k = len(nonzero)
         abs_idx = [abs(idx) - 1 for idx in nonzero]
         if any(i < 0 or i >= len(verts) for i in abs_idx):
             continue
 
-        # Record visible directed edges (positive vertex index => edge starting at that vertex is visible)
-        for i in range(k):
-            if nonzero[i] > 0:
-                visible_edges.append((abs_idx[i], abs_idx[(i + 1) % k]))
-
-        # Fan-triangulate quad (or keep triangle)
-        triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
-        if k == 4:
-            triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
+        if len(abs_idx) == 3:
+            triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
+        elif len(abs_idx) == 4:
+            # Handle both convex and concave quads cleanly
+            q_pts = [verts[i] for i in abs_idx]
+            try:
+                qn = _newell_normal(q_pts)
+                u, v = _plane_basis(qn)
+                q_orig = np.asarray(q_pts, dtype=float).mean(axis=0)
+                q_2d = [(float((np.array(p) - q_orig) @ u), float((np.array(p) - q_orig) @ v)) for p in q_pts]
+                if _is_convex_ccw_2d(q_2d):
+                    triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
+                    triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
+                else:
+                    if _signed_area_2d(q_2d) < 0:
+                        q_2d.reverse()
+                        abs_idx.reverse()
+                    for t0, t1, t2 in triangulate_polygon_2d(q_2d):
+                        triangles.append((abs_idx[t0], abs_idx[t1], abs_idx[t2]))
+            except Exception:
+                triangles.append((abs_idx[0], abs_idx[1], abs_idx[2]))
+                triangles.append((abs_idx[0], abs_idx[2], abs_idx[3]))
 
     if not triangles:
         return None
 
-    # Compute area-weighted normal from triangles
-    arr = np.asarray(verts, dtype=float)
+    # Compute area-weighted normal
     normal_sum = np.zeros(3, dtype=float)
     for i0, i1, i2 in triangles:
         normal_sum += np.cross(arr[i1] - arr[i0], arr[i2] - arr[i0])
@@ -203,7 +200,19 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
         return None
     normal = normal_sum / n_len
 
-    # Check planarity of all vertices in this polyface
+    # Derive true boundary half-edges directly from triangle topology (edges whose reverse is absent)
+    half_edge_counts: Counter = Counter()
+    for i0, i1, i2 in triangles:
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            if a != b:
+                half_edge_counts[(a, b)] += 1
+
+    boundary_edges: List[Tuple[int, int]] = []
+    for (a, b), cnt in half_edge_counts.items():
+        rev_cnt = half_edge_counts.get((b, a), 0)
+        for _ in range(max(0, cnt - rev_cnt)):
+            boundary_edges.append((a, b))
+
     centroid = arr.mean(axis=0)
     max_dev = float(np.max(np.abs((arr - centroid) @ normal)))
 
@@ -211,30 +220,61 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
         layer=layer,
         vertices=verts,
         triangles=triangles,
-        visible_edges=visible_edges,
+        boundary_edges=boundary_edges,
         normal=normal,
         max_planarity_err_in=max_dev,
     )
 
 
-def _quantize_pt(pt: Tuple[float, float, float], tol: float = 0.05) -> Tuple[int, int, int]:
-    return (
-        int(round(pt[0] / tol)),
-        int(round(pt[1] / tol)),
-        int(round(pt[2] / tol)),
-    )
+class _VertexClusterer:
+    """Tolerance-based 3D vertex clustering via 27-neighbor spatial hash (no grid aliasing)."""
+
+    def __init__(self, tol: float = 0.05) -> None:
+        self.tol = float(tol)
+        self.cell_size = max(self.tol * 2.0, 0.05)
+        self.grid: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
+        self.coords: List[np.ndarray] = []
+
+    def get_id(self, pt: Tuple[float, float, float]) -> int:
+        v = np.array(pt, dtype=float)
+        cx = int(math.floor(v[0] / self.cell_size))
+        cy = int(math.floor(v[1] / self.cell_size))
+        cz = int(math.floor(v[2] / self.cell_size))
+
+        best_id = -1
+        best_d = self.tol
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for cid in self.grid.get((cx + dx, cy + dy, cz + dz), ()):
+                        d = float(np.linalg.norm(v - self.coords[cid]))
+                        if d <= best_d:
+                            best_d = d
+                            best_id = cid
+        if best_id >= 0:
+            return best_id
+
+        new_id = len(self.coords)
+        self.coords.append(v)
+        self.grid[(cx, cy, cz)].append(new_id)
+        return new_id
 
 
-def _face_polygon_2d(face: ExtractedFace):
-    """Return (origin, u, v, normal, shapely_polygon) for point/segment-on-face queries."""
+@dataclass
+class _FaceCache:
+    origin: np.ndarray
+    u: np.ndarray
+    v: np.ndarray
+    normal: np.ndarray
+    poly: object
+    poly_buf: object
+
+
+def _build_face_cache(face: ExtractedFace, buf_tol: float = 0.02) -> Optional[_FaceCache]:
     arr = np.asarray(face.vertices, dtype=float)
     origin = arr.mean(axis=0)
     n = face.normal
-    ref = np.array([0.0, 0.0, 1.0]) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
-    u = np.cross(ref, n)
-    u /= np.linalg.norm(u)
-    v = np.cross(n, u)
-    v /= np.linalg.norm(v)
+    u, v = _plane_basis(n)
 
     tris_2d = []
     for i0, i1, i2 in face.triangles:
@@ -247,29 +287,72 @@ def _face_polygon_2d(face: ExtractedFace):
             tris_2d.append(p)
     if not tris_2d:
         return None
-    from shapely.ops import unary_union
-
     poly = unary_union(tris_2d)
-    return origin, u, v, n, poly
+    return _FaceCache(origin=origin, u=u, v=v, normal=n, poly=poly, poly_buf=poly.buffer(buf_tol))
 
 
 def _edge_rests_on_face(
     p0: np.ndarray,
     p1: np.ndarray,
-    face_cache,
-    plane_tol: float = 0.15,
-    poly_tol: float = 0.15,
+    edge_face_normal: np.ndarray,
+    fc: _FaceCache,
+    plane_tol: float = 0.05,
 ) -> bool:
-    """Return True if segment (p0, p1) lies on the plane and inside `face_cache`."""
-    origin, u, v, n, poly = face_cache
-    if abs(float((p0 - origin) @ n)) > plane_tol:
+    """Return True if segment (p0, p1) rests cleanly on a non-coplanar supporting face."""
+    # Never let coplanar overlapping faces mask each other's open edges
+    if abs(float(np.dot(edge_face_normal, fc.normal))) >= 0.99:
         return False
-    if abs(float((p1 - origin) @ n)) > plane_tol:
+    if abs(float((p0 - fc.origin) @ fc.normal)) > plane_tol:
         return False
-    d0 = p0 - origin
-    d1 = p1 - origin
-    seg = LineString([(float(d0 @ u), float(d0 @ v)), (float(d1 @ u), float(d1 @ v))])
-    return poly.buffer(poly_tol).covers(seg)
+    if abs(float((p1 - fc.origin) @ fc.normal)) > plane_tol:
+        return False
+    d0 = p0 - fc.origin
+    d1 = p1 - fc.origin
+    seg = LineString([(float(d0 @ fc.u), float(d0 @ fc.v)), (float(d1 @ fc.u), float(d1 @ fc.v))])
+    return bool(fc.poly_buf.covers(seg))
+
+
+def _detect_coplanar_overlaps(
+    structural: Sequence[ExtractedFace],
+    caches: Sequence[Optional[_FaceCache]],
+    plane_tol_in: float = 0.1,
+    area_tol_in2: float = 0.05,
+) -> List[Tuple[int, int, float]]:
+    """Return list of (face_i, face_j, overlap_area_in2) for coplanar overlapping structural faces."""
+    overlaps: List[Tuple[int, int, float]] = []
+    n = len(structural)
+    for i in range(n):
+        fi = structural[i]
+        ci = caches[i]
+        if ci is None:
+            continue
+        for j in range(i + 1, n):
+            fj = structural[j]
+            cj = caches[j]
+            if cj is None:
+                continue
+            if abs(float(np.dot(fi.normal, fj.normal))) < 0.999:
+                continue
+            if abs(float(np.dot(cj.origin - ci.origin, ci.normal))) > plane_tol_in:
+                continue
+            # Project face j triangles into face i's (u, v) frame
+            arr_j = np.asarray(fj.vertices, dtype=float)
+            tris_j = []
+            for a, b, c in fj.triangles:
+                pts2 = [
+                    (float((arr_j[idx] - ci.origin) @ ci.u), float((arr_j[idx] - ci.origin) @ ci.v))
+                    for idx in (a, b, c)
+                ]
+                p = Polygon(pts2)
+                if p.is_valid and p.area > 1e-6:
+                    tris_j.append(p)
+            if not tris_j:
+                continue
+            poly_j_in_i = unary_union(tris_j)
+            inter = ci.poly.intersection(poly_j_in_i)
+            if inter.area > area_tol_in2:
+                overlaps.append((i, j, float(inter.area)))
+    return overlaps
 
 
 def check_model(
@@ -283,7 +366,7 @@ def check_model(
     tmp_ctx = None
     try:
         if src.suffix.lower() == ".dwg":
-            dxf_path, tmp_ctx = _convert_dwg_to_temp_dxf(src)
+            dxf_path, tmp_ctx = convert_dwg_to_temp_dxf(src)
         else:
             dxf_path = src
 
@@ -294,6 +377,7 @@ def check_model(
         units_ok = units_code == 1
 
         three_d_face_count = 0
+        unmerged_other = Counter()
         faces: List[ExtractedFace] = []
         for ent in msp:
             dxftype = ent.dxftype()
@@ -303,6 +387,8 @@ def check_model(
                 ef = _extract_polyface(ent)
                 if ef is not None:
                     faces.append(ef)
+            elif dxftype in ("MESH", "INSERT", "3DSOLID", "SURFACE", "BODY"):
+                unmerged_other[dxftype] += 1
 
         structural = [f for f in faces if not f.is_audience]
         audience = [f for f in faces if f.is_audience]
@@ -318,10 +404,12 @@ def check_model(
                 f"Found {three_d_face_count} 3DFACE entities. "
                 "EASE models must use POLYLINE polyfaces (run merge_coplanar.py)."
             )
+        if unmerged_other:
+            summary = ", ".join(f"{cnt} {et}" for et, cnt in sorted(unmerged_other.items()))
+            warnings.append(f"Modelspace contains unmerged non-polyface entities: {summary}.")
         if not structural:
             errors.append("No structural POLYLINE polyface surfaces found in modelspace.")
 
-        # Bounding box in feet
         all_pts = [pt for f in faces for pt in f.vertices]
         if all_pts:
             arr_all = np.asarray(all_pts, dtype=float) / 12.0
@@ -343,45 +431,56 @@ def check_model(
         else:
             bbox_ft = {"x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0)}
 
-        # Planarity check
         non_planar = sum(1 for f in faces if f.max_planarity_err_in > 0.05)
         if non_planar > 0:
             errors.append(f"{non_planar} face(s) exceed 0.05 in planarity tolerance.")
 
-        # Edge connectivity & normal consistency check on structural faces
-        # Map undirected quantized edge -> list of (face_idx, qa, qb, p0_in, p1_in)
+        # Precompute 2D face caches once
+        face_caches = [_build_face_cache(f) for f in structural]
+
+        # Coplanar overlap detection between structural faces
+        overlaps = _detect_coplanar_overlaps(structural, face_caches)
+        if overlaps:
+            sample = ", ".join(
+                f"{structural[i].layer}/{structural[j].layer} ({area / 144.0:.1f} ft^2)"
+                for i, j, area in overlaps[:4]
+            )
+            errors.append(
+                f"{len(overlaps)} coplanar overlapping structural face pair(s) found "
+                f"(use face_with_insets or prism skip_sides): {sample}."
+            )
+
+        # Edge connectivity & normal consistency via tolerance-based vertex clustering
+        clusterer = _VertexClusterer(tol=0.05)
         edge_map: Dict[
-            Tuple[Tuple[int, int, int], Tuple[int, int, int]],
-            List[Tuple[int, Tuple[int, int, int], Tuple[int, int, int], np.ndarray, np.ndarray]],
+            Tuple[int, int],
+            List[Tuple[int, int, int, np.ndarray, np.ndarray]],
         ] = defaultdict(list)
 
         for f_idx, f in enumerate(structural):
-            for i0, i1 in f.visible_edges:
+            for i0, i1 in f.boundary_edges:
                 p0 = np.asarray(f.vertices[i0], dtype=float)
                 p1 = np.asarray(f.vertices[i1], dtype=float)
-                qa = _quantize_pt(f.vertices[i0])
-                qb = _quantize_pt(f.vertices[i1])
-                if qa == qb:
+                va = clusterer.get_id(f.vertices[i0])
+                vb = clusterer.get_id(f.vertices[i1])
+                if va == vb:
                     continue
-                key = (qa, qb) if qa < qb else (qb, qa)
-                edge_map[key].append((f_idx, qa, qb, p0, p1))
-
-        # Precompute 2D face caches for resting-on-surface detection
-        face_caches = [_face_polygon_2d(f) for f in structural]
+                key = (va, vb) if va < vb else (vb, va)
+                edge_map[key].append((f_idx, va, vb, p0, p1))
 
         open_edges = 0
         resting_contact_edges = 0
+        non_manifold_edges = 0
         flipped_edges = 0
 
         for key, uses in edge_map.items():
             if len(uses) == 1:
                 f_idx, _, _, p0, p1 = uses[0]
-                # Check if this unmatched edge rests cleanly on another structural face
                 rests = False
                 for other_idx, fc in enumerate(face_caches):
                     if other_idx == f_idx or fc is None:
                         continue
-                    if _edge_rests_on_face(p0, p1, fc):
+                    if _edge_rests_on_face(p0, p1, structural[f_idx].normal, fc):
                         rests = True
                         break
                 if rests:
@@ -389,15 +488,20 @@ def check_model(
                 else:
                     open_edges += 1
             elif len(uses) == 2:
-                (_, qa0, qb0, _, _), (_, qa1, qb1, _, _) = uses
-                # Consistent manifold orientation requires opposite directions
-                if qa0 == qa1 and qb0 == qb1:
+                (_, va0, vb0, _, _), (_, va1, vb1, _, _) = uses
+                if va0 == va1 and vb0 == vb1:
                     flipped_edges += 1
+            else:
+                non_manifold_edges += 1
 
         if open_edges > 0 and not outdoor:
             errors.append(
                 f"{open_edges} open (unmatched) edge(s) found. "
                 "Indoor EASE models must be closed (use --outdoor for open-air venues)."
+            )
+        if non_manifold_edges > 0:
+            errors.append(
+                f"{non_manifold_edges} non-manifold edge(s) shared by 3 or more faces."
             )
         if flipped_edges > 0:
             errors.append(
@@ -411,11 +515,10 @@ def check_model(
             for i0, i1, i2 in f.triangles:
                 raw_vol_in3 += float(np.dot(arr[i0], np.cross(arr[i1], arr[i2]))) / 6.0
 
-        # For inward-pointing normals, raw_vol_in3 is NEGATIVE; enclosed volume is -raw_vol_in3
         enclosed_vol_ft3 = -raw_vol_in3 / (12.0 ** 3)
         inverted_shell = False
 
-        if structural and not outdoor and flipped_edges == 0 and open_edges == 0:
+        if structural and not outdoor and flipped_edges == 0 and open_edges == 0 and non_manifold_edges == 0:
             if enclosed_vol_ft3 < 0:
                 inverted_shell = True
                 errors.append(
@@ -429,9 +532,9 @@ def check_model(
         elif flipped_edges > 0 or inverted_shell:
             vol_out = abs(enclosed_vol_ft3)
             vol_note = "UNRELIABLE — fix flipped/inverted face normals first"
-        elif open_edges > 0:
+        elif open_edges > 0 or non_manifold_edges > 0:
             vol_out = abs(enclosed_vol_ft3)
-            vol_note = "UNRELIABLE — model has open edges"
+            vol_note = "UNRELIABLE — model has open or non-manifold edges"
         elif resting_contact_edges > 0:
             vol_out = enclosed_vol_ft3
             vol_note = "approximate (interior objects rest on surfaces)"
@@ -453,8 +556,10 @@ def check_model(
             layer_counts=layer_counts,
             bbox_ft=bbox_ft,
             non_planar_faces=non_planar,
+            overlapping_faces=len(overlaps),
             open_edges=open_edges,
             resting_contact_edges=resting_contact_edges,
+            non_manifold_edges=non_manifold_edges,
             flipped_edges=flipped_edges,
             inverted_shell=inverted_shell,
             volume_ft3=vol_out,
@@ -489,12 +594,10 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
         if f.layer not in legend_handles:
             legend_handles[f.layer] = plt.Rectangle((0, 0), 1, 1, facecolor=col, edgecolor="#333333", alpha=0.75)
 
-        # Draw visible edges in orthographic views + shaded triangles in 3D
         tris_3d = []
         for i0, i1, i2 in f.triangles:
             tri = [pts_ft[i0], pts_ft[i1], pts_ft[i2]]
             tris_3d.append(tri)
-            # Fill lightly in plan for floor/stage/audience/balcony
             if f.layer in ("FLOOR", "STAGE", "BALCONY") or f.is_audience:
                 ax_plan.fill(
                     [p[0] for p in tri],
@@ -504,7 +607,7 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
                     linewidth=0,
                 )
 
-        for i0, i1 in f.visible_edges:
+        for i0, i1 in f.boundary_edges:
             a, b = pts_ft[i0], pts_ft[i1]
             lw = 1.2 if not f.is_audience else 1.5
             ax_plan.plot([a[0], b[0]], [a[1], b[1]], color=col, linewidth=lw)
@@ -514,7 +617,6 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
         poly3d = Poly3DCollection(tris_3d, facecolors=col, edgecolors="#222222", linewidths=0.25, alpha=alpha)
         ax_3d.add_collection3d(poly3d)
 
-    # Configure orthographic axes
     for ax, ttl, xl, yl in (
         (ax_plan, "Plan (Top: X vs Y, Stage +Y)", "X (ft)", "Y (ft)"),
         (ax_front, "Front Elevation (X vs Z)", "X (ft)", "Z (ft)"),
@@ -528,7 +630,6 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
         ax.axhline(0, color="#666666", linewidth=0.6, alpha=0.5)
         ax.axvline(0, color="#666666", linewidth=0.6, alpha=0.5)
 
-    # Configure 3D equal aspect bounds
     all_ft = np.vstack([np.asarray(f.vertices, dtype=float) / 12.0 for f in faces])
     mins = all_ft.min(axis=0)
     maxs = all_ft.max(axis=0)
@@ -574,10 +675,11 @@ def _print_report(report: QAReport) -> None:
         f"Y [{report.bbox_ft['y'][0]:.2f}, {report.bbox_ft['y'][1]:.2f}] ft | "
         f"Z [{report.bbox_ft['z'][0]:.2f}, {report.bbox_ft['z'][1]:.2f}] ft"
     )
-    print(f"Non-planar: {report.non_planar_faces}")
+    print(f"Non-planar: {report.non_planar_faces} | Overlaps: {report.overlapping_faces}")
     print(
         f"Edges:      {report.open_edges} open, "
         f"{report.resting_contact_edges} resting-on-surface, "
+        f"{report.non_manifold_edges} non-manifold, "
         f"{report.flipped_edges} flipped"
     )
     if report.volume_ft3 is not None:
@@ -600,14 +702,19 @@ def _print_report(report: QAReport) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Validate an EASE 5 room model (DXF/DWG) and render a 4-view preview.")
     parser.add_argument("model", help="Path to .dxf or .dwg room model")
-    parser.add_argument("--preview", help="Output path for 4-view preview PNG (default: <model>_preview.png)")
+    parser.add_argument("--preview", help="Output path for 4-view preview PNG (default: <model>_preview.png unless --json)")
     parser.add_argument("--no-preview", action="store_true", help="Skip rendering the preview PNG")
     parser.add_argument("--outdoor", action="store_true", help="Allow open shell (for outdoor venues/stadiums)")
     parser.add_argument("--json", action="store_true", help="Print QA report as JSON")
     args = parser.parse_args(argv)
 
     model_path = Path(args.model)
-    preview = None if args.no_preview else (Path(args.preview) if args.preview else model_path.with_name(model_path.stem + "_preview.png"))
+    if args.no_preview or (args.json and not args.preview):
+        preview = None
+    elif args.preview:
+        preview = Path(args.preview)
+    else:
+        preview = model_path.with_name(model_path.stem + "_preview.png")
 
     report = check_model(model_path, outdoor=args.outdoor, preview_path=preview)
     if args.json:
@@ -624,8 +731,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "layer_counts": report.layer_counts,
                     "bbox_ft": report.bbox_ft,
                     "non_planar_faces": report.non_planar_faces,
+                    "overlapping_faces": report.overlapping_faces,
                     "open_edges": report.open_edges,
                     "resting_contact_edges": report.resting_contact_edges,
+                    "non_manifold_edges": report.non_manifold_edges,
                     "flipped_edges": report.flipped_edges,
                     "inverted_shell": report.inverted_shell,
                     "volume_ft3": report.volume_ft3,

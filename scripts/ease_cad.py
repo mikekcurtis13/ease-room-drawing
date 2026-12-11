@@ -13,20 +13,23 @@ Coordinate convention (EASE 5 standard):
 
 from __future__ import annotations
 
+import copy
 import glob
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import ezdxf
 import numpy as np
-from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry import MultiPolygon, Point, Polygon
 from shapely.ops import unary_union
 
 Point2D = Tuple[float, float]
@@ -80,6 +83,10 @@ class Face:
         return self.layer.upper().startswith("AUDIENCE")
 
 
+def _dist3(a: Point3D, b: Point3D) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
 def _clean_ring_3d(pts: Sequence[Point3D], tol: float = 1e-6) -> List[Point3D]:
     """Remove consecutive duplicate points and closing repeat."""
     cleaned: List[Point3D] = []
@@ -90,10 +97,6 @@ def _clean_ring_3d(pts: Sequence[Point3D], tol: float = 1e-6) -> List[Point3D]:
     if len(cleaned) > 1 and _dist3(cleaned[0], cleaned[-1]) <= tol:
         cleaned.pop()
     return cleaned
-
-
-def _dist3(a: Point3D, b: Point3D) -> float:
-    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
 
 def _signed_area_2d(pts: Sequence[Point2D]) -> float:
@@ -112,8 +115,7 @@ def _signed_area_2d(pts: Sequence[Point2D]) -> float:
 def _newell_normal(pts: Sequence[Point3D]) -> np.ndarray:
     """Compute unit normal of a 3D polygon using Newell's method."""
     arr = np.asarray(pts, dtype=float)
-    n = len(arr)
-    if n < 3:
+    if len(arr) < 3:
         raise ValueError("A face requires at least 3 vertices.")
     nxt = np.roll(arr, -1, axis=0)
     normal = np.array(
@@ -124,14 +126,14 @@ def _newell_normal(pts: Sequence[Point3D]) -> np.ndarray:
         ],
         dtype=float,
     )
-    norm = np.linalg.norm(normal)
+    norm = float(np.linalg.norm(normal))
     if norm < 1e-10:
         raise ValueError(f"Degenerate (zero-area) polygon: {pts[:4]}")
     return normal / norm
 
 
 def _plane_basis(normal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Build orthonormal (u, v) basis perpendicular to unit normal."""
+    """Build right-handed orthonormal (u, v) basis perpendicular to unit normal."""
     n = normal / np.linalg.norm(normal)
     ref = np.array([0.0, 0.0, 1.0]) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
     u = np.cross(ref, n)
@@ -156,66 +158,167 @@ def _check_planarity(pts: Sequence[Point3D], tol_in: float = 0.05) -> Tuple[np.n
     return origin, normal, max_dev
 
 
-def _point_in_triangle_2d(
-    p: Tuple[float, float],
-    a: Tuple[float, float],
-    b: Tuple[float, float],
-    c: Tuple[float, float],
-    eps: float = 1e-9,
-) -> bool:
-    """Return True if 2D point p lies inside or on triangle (a, b, c) (CCW)."""
-    def cross(o, u, v):
-        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+def _is_convex_ccw_2d(pts: Sequence[Point2D], eps: float = 1e-9) -> bool:
+    """Return True if a 2D polygon is strictly convex (all turns same sign)."""
+    n = len(pts)
+    if n < 3:
+        return False
+    sign = 0.0
+    for i in range(n):
+        a = pts[i]
+        b = pts[(i + 1) % n]
+        c = pts[(i + 2) % n]
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if abs(cross) <= eps:
+            continue
+        if sign == 0.0:
+            sign = cross
+        elif cross * sign < 0:
+            return False
+    return sign != 0.0
 
-    c1 = cross(a, b, p)
-    c2 = cross(b, c, p)
-    c3 = cross(c, a, p)
+
+def _cross2(a: Point2D, b: Point2D, c: Point2D) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _point_in_triangle_strict(p: Point2D, a: Point2D, b: Point2D, c: Point2D, eps: float = 1e-9) -> bool:
+    """Return True if p is inside or on boundary of CCW triangle (a, b, c) excluding exact corners."""
+    for corner in (a, b, c):
+        if (p[0] - corner[0]) ** 2 + (p[1] - corner[1]) ** 2 <= eps * eps:
+            return False
+    c1 = _cross2(a, b, p)
+    c2 = _cross2(b, c, p)
+    c3 = _cross2(c, a, p)
     return c1 >= -eps and c2 >= -eps and c3 >= -eps
 
 
-def _bridge_holes(
-    outer: List[Tuple[float, float]],
-    holes: List[List[Tuple[float, float]]],
-) -> Tuple[List[Tuple[float, float]], List[int]]:
-    """Merge holes into an outer CCW polygon using mutually visible bridge edges.
+def _in_cone(prev_pt: Point2D, curr_pt: Point2D, next_pt: Point2D, target: Point2D, eps: float = 1e-9) -> bool:
+    """Return True if ray curr_pt -> target lies strictly inside the interior angular cone at curr_pt."""
+    if _cross2(prev_pt, curr_pt, next_pt) >= -eps:
+        return _cross2(prev_pt, curr_pt, target) >= -eps and _cross2(curr_pt, next_pt, target) >= -eps
+    return not (_cross2(curr_pt, next_pt, target) < -eps and _cross2(prev_pt, curr_pt, target) < -eps)
 
-    Returns (combined_2d_coords, original_vertex_index_per_combined_vertex) where
-    original indices map into the concatenated vertex list:
-        outer (0..len(outer)-1), hole0 (...), hole1 (...), ...
+
+def _find_eberly_bridge(poly: List[Point2D], m_pt: Point2D) -> int:
+    """Find a valid outer polygon vertex index mutually visible from rightmost hole vertex `m_pt`.
+
+    Implements David Eberly's algorithm (horizontal +X ray to nearest visible edge,
+    reflex-vertex triangle filtering, and interior angular-cone validation for
+    repeated bridge vertices).
     """
-    poly: List[Tuple[float, float]] = list(outer)
+    n = len(poly)
+    eps = 1e-9
+
+    best_x = float("inf")
+    best_edge = -1
+    for i in range(n):
+        a = poly[i]
+        b = poly[(i + 1) % n]
+        if (a[1] <= m_pt[1] + eps and b[1] >= m_pt[1] - eps) or (b[1] <= m_pt[1] + eps and a[1] >= m_pt[1] - eps):
+            dy = b[1] - a[1]
+            if abs(dy) < eps:
+                if abs(a[1] - m_pt[1]) <= eps:
+                    for vx in (a[0], b[0]):
+                        if vx >= m_pt[0] - eps and vx < best_x:
+                            best_x = vx
+                            best_edge = i
+                continue
+            t = (m_pt[1] - a[1]) / dy
+            if -eps <= t <= 1.0 + eps:
+                ix = a[0] + t * (b[0] - a[0])
+                if ix >= m_pt[0] - eps and ix < best_x:
+                    best_x = ix
+                    best_edge = i
+
+    if best_edge == -1:
+        candidates = sorted(range(n), key=lambda i: (poly[i][0] - m_pt[0]) ** 2 + (poly[i][1] - m_pt[1]) ** 2)
+        for idx in candidates:
+            if _in_cone(poly[(idx - 1) % n], poly[idx], poly[(idx + 1) % n], m_pt):
+                return idx
+        return candidates[0]
+
+    I = (best_x, m_pt[1])
+    a_idx = best_edge
+    b_idx = (best_edge + 1) % n
+    p_idx = a_idx if poly[a_idx][0] >= poly[b_idx][0] else b_idx
+    P = poly[p_idx]
+
+    for idx in range(n):
+        if math.hypot(poly[idx][0] - I[0], poly[idx][1] - I[1]) <= 1e-7:
+            if _in_cone(poly[(idx - 1) % n], poly[idx], poly[(idx + 1) % n], m_pt):
+                return idx
+
+    tri_area = _cross2(m_pt, I, P)
+    best_r = None
+    best_angle = float("inf")
+    best_dist_sq = float("inf")
+
+    if abs(tri_area) > eps:
+        t_a, t_b, t_c = (m_pt, I, P) if tri_area > 0 else (m_pt, P, I)
+        for i in range(n):
+            v = poly[i]
+            if math.hypot(v[0] - P[0], v[1] - P[1]) <= 1e-7:
+                continue
+            prev_v = poly[(i - 1) % n]
+            next_v = poly[(i + 1) % n]
+            if _cross2(prev_v, v, next_v) >= -eps:
+                continue
+            if not _point_in_triangle_strict(v, t_a, t_b, t_c):
+                continue
+            if not _in_cone(prev_v, v, next_v, m_pt):
+                continue
+            dx = v[0] - m_pt[0]
+            dy = v[1] - m_pt[1]
+            ang = abs(math.atan2(dy, dx))
+            dist_sq = dx * dx + dy * dy
+            if (ang < best_angle - 1e-9) or (abs(ang - best_angle) <= 1e-9 and dist_sq < best_dist_sq):
+                best_angle = ang
+                best_dist_sq = dist_sq
+                best_r = i
+
+    chosen = best_r if best_r is not None else p_idx
+    chosen_pt = poly[chosen]
+
+    matching = [i for i in range(n) if math.hypot(poly[i][0] - chosen_pt[0], poly[i][1] - chosen_pt[1]) <= 1e-7]
+    for idx in matching:
+        if _in_cone(poly[(idx - 1) % n], poly[idx], poly[(idx + 1) % n], m_pt):
+            return idx
+    return chosen
+
+
+def _bridge_holes(
+    outer: List[Point2D],
+    holes: List[List[Point2D]],
+) -> Tuple[List[Point2D], List[int]]:
+    """Merge CW holes into a CCW outer polygon using Eberly's visibility bridges."""
+    poly: List[Point2D] = list(outer)
     idxs: List[int] = list(range(len(outer)))
 
     if not holes:
         return poly, idxs
 
-    # Compute starting global index for each hole
     hole_entries = []
     offset = len(outer)
     for h in holes:
-        # Ensure hole is CW in 2D
         h_pts = list(h)
         h_idx = list(range(offset, offset + len(h_pts)))
         if _signed_area_2d(h_pts) > 0:
             h_pts.reverse()
             h_idx.reverse()
-        max_i = max(range(len(h_pts)), key=lambda i: h_pts[i][0])
+        max_i = max(range(len(h_pts)), key=lambda i: (h_pts[i][0], h_pts[i][1]))
         hole_entries.append((h_pts[max_i][0], h_pts, h_idx, max_i))
         offset += len(h_pts)
 
-    # Process holes from rightmost vertex to leftmost
     hole_entries.sort(key=lambda item: item[0], reverse=True)
 
     for _, h_pts, h_idx, m_idx in hole_entries:
         m_pt = h_pts[m_idx]
-        # Find nearest visible vertex on current outer polygon with x >= m_pt.x
-        best_o = _find_bridge_vertex(poly, m_pt)
+        best_o = _find_eberly_bridge(poly, m_pt)
 
-        # Rotate hole so it starts at m_idx
         h_pts_rot = h_pts[m_idx:] + h_pts[:m_idx]
         h_idx_rot = h_idx[m_idx:] + h_idx[:m_idx]
 
-        # Splice hole into outer polygon at best_o
         poly = (
             poly[: best_o + 1]
             + h_pts_rot
@@ -232,106 +335,76 @@ def _bridge_holes(
     return poly, idxs
 
 
-def _segments_intersect_proper(
-    a: Tuple[float, float],
-    b: Tuple[float, float],
-    c: Tuple[float, float],
-    d: Tuple[float, float],
-    eps: float = 1e-9,
-) -> bool:
-    """Return True if segments ab and cd intersect strictly inside both segments."""
-    def orient(p, q, r):
-        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-
-    o1 = orient(a, b, c)
-    o2 = orient(a, b, d)
-    o3 = orient(c, d, a)
-    o4 = orient(c, d, b)
-    return (o1 * o2 < -eps) and (o3 * o4 < -eps)
-
-
-def _find_bridge_vertex(poly: List[Tuple[float, float]], m_pt: Tuple[float, float]) -> int:
-    """Find a vertex index on `poly` mutually visible from hole vertex `m_pt`."""
-    n = len(poly)
-    # Candidate vertices sorted by distance to m_pt (preferring x >= m_pt[0])
-    candidates = sorted(
-        range(n),
-        key=lambda i: (
-            0 if poly[i][0] >= m_pt[0] - 1e-9 else 1,
-            (poly[i][0] - m_pt[0]) ** 2 + (poly[i][1] - m_pt[1]) ** 2,
-        ),
-    )
-    for idx in candidates:
-        target = poly[idx]
-        blocked = False
-        for i in range(n):
-            j = (i + 1) % n
-            if i == idx or j == idx:
-                continue
-            if _segments_intersect_proper(m_pt, target, poly[i], poly[j]):
-                blocked = True
-                break
-        if not blocked:
-            return idx
-    return candidates[0]
-
-
 def _ear_clip_triangulate(
-    pts_2d: List[Tuple[float, float]],
+    pts_2d: List[Point2D],
     orig_indices: List[int],
+    valid_poly: Optional[Polygon] = None,
 ) -> List[Tuple[int, int, int]]:
-    """Ear-clipping triangulation of a simple (possibly bridge-merged) CCW 2D polygon.
+    """Validated ear-clipping triangulation of a CCW 2D polygon (with optional bridged holes).
 
-    Returns list of triangles as triples of original vertex indices.
+    Raises ValueError rather than emitting corrupt overlapping geometry.
     """
     n = len(pts_2d)
     if n < 3:
         return []
     if n == 3:
-        return [(orig_indices[0], orig_indices[1], orig_indices[2])]
+        if _cross2(pts_2d[0], pts_2d[1], pts_2d[2]) > 1e-10:
+            return [(orig_indices[0], orig_indices[1], orig_indices[2])]
+        return []
 
-    # Work on index list into pts_2d
     verts = list(range(n))
     triangles: List[Tuple[int, int, int]] = []
-    max_iters = n * n * 2
+    max_iters = n * n * 3
     iters = 0
+
+    def _is_valid_ear(prev_v: int, curr_v: int, next_v: int, m: int) -> bool:
+        a, b, c = pts_2d[prev_v], pts_2d[curr_v], pts_2d[next_v]
+        cross = _cross2(a, b, c)
+        if cross <= 1e-10:
+            return False
+
+        for j in range(m):
+            test_v = verts[j]
+            if test_v in (prev_v, curr_v, next_v):
+                continue
+            p = pts_2d[test_v]
+            if (
+                (p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2 < 1e-12
+                or (p[0] - b[0]) ** 2 + (p[1] - b[1]) ** 2 < 1e-12
+                or (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 < 1e-12
+            ):
+                continue
+            if _point_in_triangle_strict(p, a, b, c, eps=1e-9):
+                return False
+
+        if valid_poly is not None:
+            cx = (a[0] + b[0] + c[0]) / 3.0
+            cy = (a[1] + b[1] + c[1]) / 3.0
+            if not valid_poly.covers(Point(cx, cy)):
+                return False
+
+        return True
 
     while len(verts) > 3 and iters < max_iters:
         iters += 1
         ear_found = False
         m = len(verts)
+
+        for i in range(m):
+            p0 = pts_2d[verts[i]]
+            p1 = pts_2d[verts[(i + 1) % m]]
+            if (p0[0] - p1[0]) ** 2 + (p0[1] - p1[1]) ** 2 < 1e-12:
+                verts.pop(i)
+                ear_found = True
+                break
+        if ear_found:
+            continue
+
         for i in range(m):
             prev_v = verts[(i - 1) % m]
             curr_v = verts[i]
             next_v = verts[(i + 1) % m]
-
-            a = pts_2d[prev_v]
-            b = pts_2d[curr_v]
-            c = pts_2d[next_v]
-
-            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-            if cross <= 1e-10:
-                continue  # reflex or collinear
-
-            # Ensure no other vertex lies inside triangle (a, b, c)
-            contains_other = False
-            for j in range(m):
-                test_v = verts[j]
-                if test_v in (prev_v, curr_v, next_v):
-                    continue
-                p = pts_2d[test_v]
-                # Skip duplicate bridge vertices at same coordinates as triangle corners
-                if (
-                    (p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2 < 1e-12
-                    or (p[0] - b[0]) ** 2 + (p[1] - b[1]) ** 2 < 1e-12
-                    or (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 < 1e-12
-                ):
-                    continue
-                if _point_in_triangle_2d(p, a, b, c):
-                    contains_other = True
-                    break
-
-            if not contains_other:
+            if _is_valid_ear(prev_v, curr_v, next_v, m):
                 t = (orig_indices[prev_v], orig_indices[curr_v], orig_indices[next_v])
                 if len({t[0], t[1], t[2]}) == 3:
                     triangles.append(t)
@@ -340,77 +413,136 @@ def _ear_clip_triangulate(
                 break
 
         if not ear_found:
-            # Fallback: remove any collinear/zero-area vertex to make progress
+            # Remove 180-degree zero-area bridge spikes where prev == next
             removed = False
             for i in range(m):
                 a = pts_2d[verts[(i - 1) % m]]
-                b = pts_2d[verts[i]]
                 c = pts_2d[verts[(i + 1) % m]]
-                cross = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
-                if cross <= 1e-8:
+                if (a[0] - c[0]) ** 2 + (a[1] - c[1]) ** 2 < 1e-12:
                     verts.pop(i)
                     removed = True
                     break
-            if not removed:
-                # Last resort: clip the sharpest convex corner
-                best_i = 0
-                best_cross = -1.0
-                for i in range(m):
-                    a = pts_2d[verts[(i - 1) % m]]
-                    b = pts_2d[verts[i]]
-                    c = pts_2d[verts[(i + 1) % m]]
-                    cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-                    if cross > best_cross:
-                        best_cross = cross
-                        best_i = i
-                prev_v = verts[(best_i - 1) % m]
-                curr_v = verts[best_i]
-                next_v = verts[(best_i + 1) % m]
-                t = (orig_indices[prev_v], orig_indices[curr_v], orig_indices[next_v])
-                if len({t[0], t[1], t[2]}) == 3:
-                    triangles.append(t)
-                verts.pop(best_i)
+            if removed:
+                continue
+
+            # Relax diagonal-only collinearity (strict interior check + centroid inside valid_poly)
+            for i in range(m):
+                prev_v = verts[(i - 1) % m]
+                curr_v = verts[i]
+                next_v = verts[(i + 1) % m]
+                a, b, c = pts_2d[prev_v], pts_2d[curr_v], pts_2d[next_v]
+                if _cross2(a, b, c) <= 1e-10:
+                    continue
+                if valid_poly is not None:
+                    cx = (a[0] + b[0] + c[0]) / 3.0
+                    cy = (a[1] + b[1] + c[1]) / 3.0
+                    if not valid_poly.covers(Point(cx, cy)):
+                        continue
+                strictly_inside = False
+                for j in range(m):
+                    tv = verts[j]
+                    if tv in (prev_v, curr_v, next_v):
+                        continue
+                    p = pts_2d[tv]
+                    if (
+                        _cross2(a, b, p) > 1e-9
+                        and _cross2(b, c, p) > 1e-9
+                        and _cross2(c, a, p) > 1e-9
+                    ):
+                        strictly_inside = True
+                        break
+                if not strictly_inside:
+                    t = (orig_indices[prev_v], orig_indices[curr_v], orig_indices[next_v])
+                    if len({t[0], t[1], t[2]}) == 3:
+                        triangles.append(t)
+                    verts.pop(i)
+                    ear_found = True
+                    break
+
+            if not ear_found:
+                raise ValueError(
+                    "Triangulation failed: unable to find a valid ear without creating overlapping geometry."
+                )
 
     if len(verts) == 3:
-        t = (orig_indices[verts[0]], orig_indices[verts[1]], orig_indices[verts[2]])
-        if len({t[0], t[1], t[2]}) == 3:
-            triangles.append(t)
+        a, b, c = pts_2d[verts[0]], pts_2d[verts[1]], pts_2d[verts[2]]
+        if _cross2(a, b, c) > 1e-10:
+            t = (orig_indices[verts[0]], orig_indices[verts[1]], orig_indices[verts[2]])
+            if len({t[0], t[1], t[2]}) == 3:
+                triangles.append(t)
 
     return triangles
+
+
+def triangulate_polygon_2d(
+    outer_2d: List[Point2D],
+    holes_2d: Optional[List[List[Point2D]]] = None,
+) -> List[Tuple[int, int, int]]:
+    """Triangulate a 2D CCW polygon with optional CW holes and verify area conservation.
+
+    Returns triangles as 0-based indices into `outer_2d + sum(holes_2d, [])`.
+    Raises ValueError if triangulated area diverges from `outer - holes`.
+    """
+    holes_2d = holes_2d or []
+    valid_poly = Polygon(outer_2d, holes_2d)
+    if not valid_poly.is_valid:
+        valid_poly = valid_poly.buffer(0)
+    expected_area = float(valid_poly.area)
+    if expected_area <= 1e-6:
+        return []
+
+    all_pts = list(outer_2d)
+    for h in holes_2d:
+        all_pts.extend(h)
+
+    merged_2d, merged_idx = _bridge_holes(outer_2d, holes_2d)
+    tris = _ear_clip_triangulate(merged_2d, merged_idx, valid_poly=valid_poly)
+
+    tri_area = 0.0
+    for i0, i1, i2 in tris:
+        a = 0.5 * _cross2(all_pts[i0], all_pts[i1], all_pts[i2])
+        if a < -1e-6:
+            raise ValueError("Triangulation produced an inverted triangle.")
+        tri_area += a
+
+    if abs(tri_area - expected_area) > max(1e-2, 1e-3 * expected_area):
+        raise ValueError(
+            f"Triangulation area mismatch: got {tri_area:.4f} in^2 vs expected {expected_area:.4f} in^2."
+        )
+    return tris
 
 
 def _write_face_as_polyface(msp, face: Face) -> None:
     """Write a single Face as ONE DXF POLYLINE polyface entity.
 
-    - 3 or 4 vertices with no holes: single polyface record, all edges visible.
-    - >4 vertices or holes: triangulated inside ONE polyface entity with
-      internal edges marked invisible (negative DXF vertex indices) and
-      true boundary edges marked visible (positive indices).
+    - 3-vertex or strictly convex 4-vertex polygon with no holes: single polyface record.
+    - Concave quad, >4 vertices, or polygon with holes: validated triangulation inside
+      ONE polyface entity with internal edges invisible (negative indices), boundary edges
+      visible (positive indices), and DXF group codes 71/72 set.
     """
     pf = msp.add_polyface(dxfattribs={"layer": face.layer})
     outer = face.outer
     holes = face.holes
 
-    if not holes and len(outer) in (3, 4):
-        pf.append_face(outer, dxfattribs={"layer": face.layer})
-        return
-
-    # Project outer + holes to local 2D plane for triangulation
-    origin, normal, _ = _check_planarity(outer, tol_in=0.25)
+    origin, normal, _ = _check_planarity(outer, tol_in=0.05)
     u, v = _plane_basis(normal)
 
-    def to_2d(p: Point3D) -> Tuple[float, float]:
+    def to_2d(p: Point3D) -> Point2D:
         d = np.array(p, dtype=float) - origin
         return (float(d @ u), float(d @ v))
 
-    all_pts_3d: List[Point3D] = list(outer)
     outer_2d = [to_2d(p) for p in outer]
-    holes_2d: List[List[Tuple[float, float]]] = []
+
+    if not holes and (len(outer) == 3 or (len(outer) == 4 and _is_convex_ccw_2d(outer_2d))):
+        pf.append_face(outer, dxfattribs={"layer": face.layer})
+        return
+
+    all_pts_3d: List[Point3D] = list(outer)
+    holes_2d: List[List[Point2D]] = []
     for h in holes:
         all_pts_3d.extend(h)
         holes_2d.append([to_2d(p) for p in h])
 
-    # Collect boundary directed edges (as unordered pairs of global vertex indices)
     boundary_edges = set()
     n_out = len(outer)
     for i in range(n_out):
@@ -424,44 +556,29 @@ def _write_face_as_polyface(msp, face: Face) -> None:
             boundary_edges.add((min(a, b), max(a, b)))
         offset += nh
 
-    # Ensure outer_2d is CCW for ear-clipping (keep track if reversed)
-    reversed_outer = False
     if _signed_area_2d(outer_2d) < 0:
-        # Should not happen since (u, v, normal) is right-handed and normal comes from outer
-        reversed_outer = True
-        outer_2d = list(reversed(outer_2d))
+        raise ValueError(f"Face on layer '{face.layer}' has inverted 2D projection.")
 
-    merged_2d, merged_idx = _bridge_holes(outer_2d, holes_2d)
-    if reversed_outer:
-        # Remap outer indices back
-        merged_idx = [
-            (n_out - 1 - idx) if idx < n_out else idx for idx in merged_idx
-        ]
-
-    tris = _ear_clip_triangulate(merged_2d, merged_idx)
+    tris = triangulate_polygon_2d(outer_2d, holes_2d)
     if not tris:
         return
 
-    # Add all vertices once to the polyface, then emit face records with edge visibility
-    # ezdxf polyface vertex indices are 1-based; negative index hides the edge starting at that vertex.
-    pf_verts = []
     vertex_flags = (
         ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX | ezdxf.const.VTX_3D_POLYGON_MESH_VERTEX
     )
-    face_record_flags = ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX
+    face_record_flags = ezdxf.const.VTX_3D_POLYFACE_MESH_VERTEX  # 128 only (face record)
 
     for pt in all_pts_3d:
-        vtx = pf.append_vertex(
+        pf.append_vertex(
             pt,
             dxfattribs={
                 "layer": face.layer,
                 "flags": vertex_flags,
             },
         )
-        pf_verts.append(vtx)
 
+    emitted = 0
     for i0, i1, i2 in tris:
-        # Verify triangle winding matches face normal
         p0 = np.array(all_pts_3d[i0])
         p1 = np.array(all_pts_3d[i1])
         p2 = np.array(all_pts_3d[i2])
@@ -469,13 +586,12 @@ def _write_face_as_polyface(msp, face: Face) -> None:
         if np.linalg.norm(tri_n) < 1e-10:
             continue
         if float(tri_n @ normal) < 0:
-            i1, i2 = i2, i1
+            raise ValueError(f"Face on layer '{face.layer}' produced an inverted 3D triangle.")
 
         e01 = (min(i0, i1), max(i0, i1))
         e12 = (min(i1, i2), max(i1, i2))
         e20 = (min(i2, i0), max(i2, i0))
 
-        # 1-based DXF polyface indices; negative means the edge starting at this vertex is invisible
         v0 = (i0 + 1) if e01 in boundary_edges else -(i0 + 1)
         v1 = (i1 + 1) if e12 in boundary_edges else -(i1 + 1)
         v2 = (i2 + 1) if e20 in boundary_edges else -(i2 + 1)
@@ -489,16 +605,20 @@ def _write_face_as_polyface(msp, face: Face) -> None:
                 "vtx2": v2,
             },
         )
-        # Polyface.append_vertex() ORs in the coordinate-vertex bit (64); clear it for face records (128 only).
         pf.vertices[-1].dxf.flags = face_record_flags
+        emitted += 1
+
+    pf.dxf.m_count = len(all_pts_3d)
+    pf.dxf.n_count = emitted
+
+
+def _version_sort_key(path: Path) -> Tuple[int, ...]:
+    nums = [int(m) for m in re.findall(r"\d+", path.parent.name)]
+    return tuple(nums) if nums else (0,)
 
 
 def find_oda_converter() -> Optional[Path]:
-    """Locate ODA File Converter across Windows, macOS, and Linux.
-
-    Checks `ODA_FILE_CONVERTER` environment variable first, then searches
-    standard installation directories and selects the newest version.
-    """
+    """Locate ODA File Converter across Windows, macOS, and Linux."""
     env_path = os.environ.get("ODA_FILE_CONVERTER")
     if env_path:
         p = Path(env_path).expanduser()
@@ -518,8 +638,7 @@ def find_oda_converter() -> Optional[Path]:
             pattern = os.path.join(root, "ODA", "ODAFileConverter*", "ODAFileConverter.exe")
             for match in glob.glob(pattern):
                 candidates.append(Path(match))
-        # Sort descending so highest version number comes first
-        candidates.sort(key=lambda p: p.parent.name, reverse=True)
+        candidates.sort(key=_version_sort_key, reverse=True)
     elif system == "Darwin":
         mac_paths = [
             Path("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
@@ -533,8 +652,17 @@ def find_oda_converter() -> Optional[Path]:
         for p in (Path("/usr/bin/ODAFileConverter"), Path("/usr/local/bin/ODAFileConverter")):
             if p.is_file():
                 candidates.append(p)
+        for match in sorted(glob.glob("/opt/ODAFileConverter*/ODAFileConverter"), reverse=True):
+            candidates.append(Path(match))
 
     return candidates[0] if candidates else None
+
+
+def _oda_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    if platform.system() == "Linux" and not env.get("DISPLAY"):
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return env
 
 
 def convert_dxf_to_dwg(
@@ -561,20 +689,18 @@ def convert_dxf_to_dwg(
         in_dir.mkdir()
         out_dir.mkdir()
 
-        tmp_dxf = in_dir / dxf_path.name
-        shutil.copy2(dxf_path, tmp_dxf)
-
+        shutil.copy2(dxf_path, in_dir / dxf_path.name)
         cmd = [
             str(oda),
             str(in_dir),
             str(out_dir),
             acad_version,
             "DWG",
-            "0",  # recurse = no
-            "1",  # audit = yes
-            "*.dxf",
+            "0",
+            "1",
+            f"*{dxf_path.suffix}",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, env=_oda_env())
         produced = out_dir / (dxf_path.stem + ".dwg")
         if result.returncode != 0 or not produced.is_file():
             raise RuntimeError(
@@ -583,6 +709,45 @@ def convert_dxf_to_dwg(
             )
         shutil.copy2(produced, dwg_path)
     return dwg_path
+
+
+def convert_dwg_to_temp_dxf(dwg_path: Union[str, Path]) -> Tuple[Path, tempfile.TemporaryDirectory]:
+    """Convert a DWG file to a temporary DXF using ODA File Converter.
+
+    Caller must clean up the returned TemporaryDirectory.
+    """
+    oda = find_oda_converter()
+    if oda is None:
+        raise ODANotFoundError(
+            "ODA File Converter is required to read .dwg files. "
+            "Pass a .dxf file or install ODA File Converter."
+        )
+    src = Path(dwg_path).resolve()
+    tmp = tempfile.TemporaryDirectory(prefix="ease_dwg_")
+    try:
+        in_dir = Path(tmp.name) / "in"
+        out_dir = Path(tmp.name) / "out"
+        in_dir.mkdir()
+        out_dir.mkdir()
+        shutil.copy2(src, in_dir / src.name)
+        cmd = [
+            str(oda),
+            str(in_dir),
+            str(out_dir),
+            "ACAD2018",
+            "DXF",
+            "0",
+            "1",
+            f"*{src.suffix}",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, env=_oda_env())
+        dxf_out = out_dir / (src.stem + ".dxf")
+        if res.returncode != 0 or not dxf_out.is_file():
+            raise RuntimeError(f"ODA conversion to DXF failed: {res.stderr or res.stdout}")
+        return dxf_out, tmp
+    except Exception:
+        tmp.cleanup()
+        raise
 
 
 class RoomModel:
@@ -616,15 +781,7 @@ class RoomModel:
         inside_point: Optional[Sequence[float]] = None,
         ensure_planar: bool = True,
     ) -> Face:
-        """Add a single flat polygon face on `layer`.
-
-        Args:
-            pts: Sequence of (x, y, z) vertices in model units.
-            layer: DXF layer name (e.g. "FLOOR", "WALLS", "CEILING", "GLASS").
-            normal: Optional target normal vector (dx, dy, dz) to orient winding.
-            inside_point: Optional point inside the room to orient normal toward.
-            ensure_planar: Validate planarity (default True).
-        """
+        """Add a single flat polygon face on `layer`."""
         pts_in = _clean_ring_3d([self._to_in_pt(p) for p in pts])
         if len(pts_in) < 3:
             raise ValueError(f"Face on layer '{layer}' needs at least 3 distinct vertices.")
@@ -657,12 +814,7 @@ class RoomModel:
         normal: Optional[Sequence[float]] = None,
         inside_point: Optional[Sequence[float]] = None,
     ) -> List[Face]:
-        """Add a flat host face with one or more flush coplanar insets (glass, acoustic panels).
-
-        The inset areas are cleanly subtracted from the host face so there is
-        no overlapping geometry, and each inset is emitted on its own layer with
-        the exact same normal direction.
-        """
+        """Add a flat host face with one or more flush coplanar insets (glass, acoustic panels)."""
         outer_in = _clean_ring_3d([self._to_in_pt(p) for p in outer_pts])
         origin, cur_n, _ = _check_planarity(outer_in)
 
@@ -678,11 +830,11 @@ class RoomModel:
 
         u, v = _plane_basis(cur_n)
 
-        def to_2d(pt_in: Point3D) -> Tuple[float, float]:
+        def to_2d(pt_in: Point3D) -> Point2D:
             d = np.array(pt_in, dtype=float) - origin
             return (float(d @ u), float(d @ v))
 
-        def to_3d(pt_2d: Tuple[float, float]) -> Point3D:
+        def to_3d(pt_2d: Point2D) -> Point3D:
             p = origin + pt_2d[0] * u + pt_2d[1] * v
             return (float(p[0]), float(p[1]), float(p[2]))
 
@@ -690,11 +842,11 @@ class RoomModel:
         if not outer_poly.is_valid:
             outer_poly = outer_poly.buffer(0)
 
+        claimed = Polygon()
         inset_polys = []
         created: List[Face] = []
         for inset_pts, inset_layer in insets:
             in_pts_3d = _clean_ring_3d([self._to_in_pt(p) for p in inset_pts])
-            # Verify coplanarity with host face
             for p in in_pts_3d:
                 dev = abs(float((np.array(p) - origin) @ cur_n))
                 if dev > 0.1:
@@ -706,10 +858,14 @@ class RoomModel:
             if not ipoly.is_valid:
                 ipoly = ipoly.buffer(0)
             clipped = ipoly.intersection(outer_poly)
-            if clipped.is_empty:
+            if not claimed.is_empty:
+                clipped = clipped.difference(claimed)
+            polygonal = _only_polygons(clipped)
+            if polygonal is None or polygonal.area < 1e-4:
                 continue
-            inset_polys.append(clipped)
-            created.extend(self._emit_shapely_geom(clipped, inset_layer.upper(), to_3d, cur_n))
+            claimed = unary_union([claimed, polygonal]) if not claimed.is_empty else polygonal
+            inset_polys.append(polygonal)
+            created.extend(self._emit_shapely_geom(polygonal, inset_layer.upper(), to_3d, cur_n))
 
         host_geom = outer_poly.difference(unary_union(inset_polys)) if inset_polys else outer_poly
         created.extend(self._emit_shapely_geom(host_geom, layer.upper(), to_3d, cur_n))
@@ -719,10 +875,9 @@ class RoomModel:
         self,
         geom,
         layer: str,
-        to_3d: Callable[[Tuple[float, float]], Point3D],
+        to_3d: Callable[[Point2D], Point3D],
         target_normal: np.ndarray,
     ) -> List[Face]:
-        """Convert a Shapely Polygon/MultiPolygon into Face objects."""
         polys: List[Polygon] = []
         if isinstance(geom, Polygon):
             polys = [geom]
@@ -769,13 +924,8 @@ class RoomModel:
         normal: Optional[Sequence[float]] = None,
         inside_point: Optional[Sequence[float]] = None,
         gable_points: Optional[Sequence[Point3D]] = None,
-    ) -> Face:
-        """Build a vertical wall from 2D point p0 to p1.
-
-        `z_bottom` and `z_top` may be scalars, (z_at_p0, z_at_p1) pairs, or
-        callables f(x, y) -> z. Use `gable_points` for intermediate peaks along
-        the top edge (e.g. a gable roof ridge).
-        """
+    ) -> Optional[Face]:
+        """Build a vertical wall from 2D point p0 to p1. Returns None if wall has zero height."""
         x0, y0 = float(p0[0]), float(p0[1])
         x1, y1 = float(p1[0]), float(p1[1])
 
@@ -791,9 +941,11 @@ class RoomModel:
             zt0 = self._eval_z(z_top, x0, y0)
             zt1 = self._eval_z(z_top, x1, y1)
 
+        if abs(zt0 - zb0) < 1e-6 and abs(zt1 - zb1) < 1e-6 and not gable_points:
+            return None
+
         pts: List[Point3D] = [(x0, y0, zb0), (x1, y1, zb1), (x1, y1, zt1)]
         if gable_points:
-            # Sort intermediate gable points from p1 back toward p0
             dx, dy = x1 - x0, y1 - y0
             seg_len_sq = dx * dx + dy * dy
             ordered = sorted(
@@ -816,16 +968,13 @@ class RoomModel:
         ridge_x: Optional[float] = None,
         ridge_y: Optional[float] = None,
         outward: bool = False,
+        skip_edges: Optional[Sequence[int]] = None,
     ) -> List[Face]:
         """Build vertical walls around an entire 2D room perimeter.
 
         Derives each wall's inward normal from the outline's signed area, so it
-        is safe for concave, L-shaped, T-shaped, and notched rooms where a
-        single interior reference point would flip walls.
-
-        If `ridge_x` or `ridge_y` is given (e.g. a gable ridge along X=0), any
-        wall segment crossing that line automatically gets a top peak vertex
-        evaluated from `z_top(x, y)`.
+        is safe for concave, L-shaped, T-shaped, and notched rooms.
+        Use `skip_edges` (0-based edge indices) to omit a side flush with an existing wall.
         """
         ring = [(float(p[0]), float(p[1])) for p in outline]
         if len(ring) > 1 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) < 1e-9:
@@ -837,10 +986,13 @@ class RoomModel:
         if abs(area) < 1e-9:
             raise ValueError("walls_around outline has zero area.")
         ccw = area > 0
+        skip_set = set(skip_edges or ())
 
         created: List[Face] = []
         n = len(ring)
         for i in range(n):
+            if i in skip_set:
+                continue
             p0 = ring[i]
             p1 = ring[(i + 1) % n]
             dx = p1[0] - p0[0]
@@ -848,51 +1000,38 @@ class RoomModel:
             if math.hypot(dx, dy) < 1e-9:
                 continue
 
-            # For a CCW outline, left-hand normal (-dy, dx, 0) points inward.
             inward_n = (-dy, dx, 0.0) if ccw else (dy, -dx, 0.0)
             target_n = (-inward_n[0], -inward_n[1], 0.0) if outward else inward_n
 
             gables: List[Point3D] = []
-            if ridge_x is not None:
-                if (p0[0] - ridge_x) * (p1[0] - ridge_x) < 0:
-                    t = (ridge_x - p0[0]) / (p1[0] - p0[0])
-                    ry = p0[1] + t * (p1[1] - p0[1])
-                    gables.append((ridge_x, ry, self._eval_z(z_top, ridge_x, ry)))
-            if ridge_y is not None:
-                if (p0[1] - ridge_y) * (p1[1] - ridge_y) < 0:
-                    t = (ridge_y - p0[1]) / (p1[1] - p0[1])
-                    rx = p0[0] + t * (p1[0] - p0[0])
-                    gables.append((rx, ridge_y, self._eval_z(z_top, rx, ridge_y)))
+            if ridge_x is not None and (p0[0] - ridge_x) * (p1[0] - ridge_x) < 0:
+                t = (ridge_x - p0[0]) / (p1[0] - p0[0])
+                ry = p0[1] + t * (p1[1] - p0[1])
+                gables.append((ridge_x, ry, self._eval_z(z_top, ridge_x, ry)))
+            if ridge_y is not None and (p0[1] - ridge_y) * (p1[1] - ridge_y) < 0:
+                t = (ridge_y - p0[1]) / (p1[1] - p0[1])
+                rx = p0[0] + t * (p1[0] - p0[0])
+                gables.append((rx, ridge_y, self._eval_z(z_top, rx, ridge_y)))
 
-            created.append(
-                self.wall(
-                    p0,
-                    p1,
-                    z_bottom=z_bottom,
-                    z_top=z_top,
-                    layer=layer,
-                    normal=target_n,
-                    gable_points=gables or None,
-                )
+            f = self.wall(
+                p0,
+                p1,
+                z_bottom=z_bottom,
+                z_top=z_top,
+                layer=layer,
+                normal=target_n,
+                gable_points=gables or None,
             )
+            if f is not None:
+                created.append(f)
         return created
 
-    def floor(
-        self,
-        outline: Sequence[Point2D],
-        z: ZSpec = 0.0,
-        layer: str = "FLOOR",
-    ) -> Face:
+    def floor(self, outline: Sequence[Point2D], z: ZSpec = 0.0, layer: str = "FLOOR") -> Face:
         """Add a horizontal or sloped floor face (normal pointing +Z into the room)."""
         pts = [(float(x), float(y), self._eval_z(z, float(x), float(y))) for x, y in outline]
         return self.face(pts, layer=layer, normal=(0.0, 0.0, 1.0))
 
-    def ceiling(
-        self,
-        outline: Sequence[Point2D],
-        z: ZSpec = 20.0,
-        layer: str = "CEILING",
-    ) -> Face:
+    def ceiling(self, outline: Sequence[Point2D], z: ZSpec = 20.0, layer: str = "CEILING") -> Face:
         """Add a horizontal or sloped ceiling face (normal pointing -Z into the room)."""
         pts = [(float(x), float(y), self._eval_z(z, float(x), float(y))) for x, y in outline]
         return self.face(pts, layer=layer, normal=(0.0, 0.0, -1.0))
@@ -906,14 +1045,24 @@ class RoomModel:
         *,
         include_top: bool = True,
         include_bottom: bool = False,
+        skip_sides: Optional[Sequence[int]] = None,
     ) -> List[Face]:
         """Add a solid prism (stage, riser, FOH desk, balcony mass) inside the room.
 
         Normals point outward from the prism (into the room air volume).
+        Pass `skip_sides` (0-based outline edge indices) when a side of the prism
+        sits flush against a room wall to avoid coplanar overlapping faces.
         """
         created: List[Face] = []
         created.extend(
-            self.walls_around(outline, z_bottom=z_bottom, z_top=z_top, layer=layer, outward=True)
+            self.walls_around(
+                outline,
+                z_bottom=z_bottom,
+                z_top=z_top,
+                layer=layer,
+                outward=True,
+                skip_edges=skip_sides,
+            )
         )
         if include_top:
             created.append(self.floor(outline, z=z_top, layer=layer))
@@ -921,41 +1070,53 @@ class RoomModel:
             created.append(self.ceiling(outline, z=z_bottom, layer=layer))
         return created
 
-    def audience(
-        self,
-        outline: Sequence[Point2D],
-        z: ZSpec = 0.0,
-        layer: str = "AUDIENCE",
-    ) -> Face:
+    def audience(self, outline: Sequence[Point2D], z: ZSpec = 0.0, layer: str = "AUDIENCE") -> Face:
         """Add an audience listening area face at floor level (EASE adds ear height)."""
         layer_name = layer.upper()
         if not layer_name.startswith("AUDIENCE"):
             layer_name = f"AUDIENCE {layer_name}"
         return self.floor(outline, z=z, layer=layer_name)
 
-    def weld_t_junctions(self, tol_in: Optional[float] = None) -> int:
-        """Split edges wherever another face's vertex lies on an edge interior.
-
-        Returns the number of T-junction vertex insertions performed.
-        """
+    def _weld_faces(self, faces: List[Face], tol_in: Optional[float] = None) -> Tuple[List[Face], int]:
+        """Return a welded copy of `faces` using spatial hashing (does not mutate self.faces)."""
         tol = self.weld_tol_in if tol_in is None else float(tol_in)
-        structural = [f for f in self.faces if not f.is_audience]
+        cell_size = max(tol * 2.0, 0.1)
+        out_faces = copy.deepcopy(faces)
+        structural = [f for f in out_faces if not f.is_audience]
 
-        # Gather all unique vertices across structural faces
-        all_verts: List[np.ndarray] = []
+        grid: Dict[Tuple[int, int, int], List[np.ndarray]] = defaultdict(list)
+
+        def cell_of(v: np.ndarray) -> Tuple[int, int, int]:
+            return (
+                int(math.floor(v[0] / cell_size)),
+                int(math.floor(v[1] / cell_size)),
+                int(math.floor(v[2] / cell_size)),
+            )
+
         for f in structural:
             for ring in [f.outer] + f.holes:
                 for p in ring:
-                    all_verts.append(np.array(p, dtype=float))
-        if not all_verts:
-            return 0
+                    v = np.array(p, dtype=float)
+                    cx, cy, cz = cell_of(v)
+                    dup = False
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for dz in (-1, 0, 1):
+                                for uv in grid.get((cx + dx, cy + dy, cz + dz), ()):
+                                    if float(np.linalg.norm(v - uv)) <= tol:
+                                        dup = True
+                                        break
+                                if dup:
+                                    break
+                            if dup:
+                                break
+                        if dup:
+                            break
+                    if not dup:
+                        grid[(cx, cy, cz)].append(v)
 
-        verts_arr = np.vstack(all_verts)
-        # Deduplicate vertices within tol
-        unique_verts: List[np.ndarray] = []
-        for v in verts_arr:
-            if not any(np.linalg.norm(v - uv) <= tol for uv in unique_verts):
-                unique_verts.append(v)
+        if not grid:
+            return out_faces, 0
 
         insertions = 0
 
@@ -972,15 +1133,24 @@ class RoomModel:
                 if seg_len <= tol * 2:
                     continue
                 ab_dir = ab / seg_len
+
+                lo = np.minimum(a, b) - tol
+                hi = np.maximum(a, b) + tol
+                c0 = cell_of(lo)
+                c1 = cell_of(hi)
+
                 mids: List[Tuple[float, Point3D]] = []
-                for v in unique_verts:
-                    ap = v - a
-                    t = float(ap @ ab_dir)
-                    if t <= tol or t >= seg_len - tol:
-                        continue
-                    proj = a + t * ab_dir
-                    if float(np.linalg.norm(v - proj)) <= tol:
-                        mids.append((t, (float(v[0]), float(v[1]), float(v[2]))))
+                for ix in range(c0[0], c1[0] + 1):
+                    for iy in range(c0[1], c1[1] + 1):
+                        for iz in range(c0[2], c1[2] + 1):
+                            for v in grid.get((ix, iy, iz), ()):
+                                ap = v - a
+                                t = float(ap @ ab_dir)
+                                if t <= tol or t >= seg_len - tol:
+                                    continue
+                                proj = a + t * ab_dir
+                                if float(np.linalg.norm(v - proj)) <= tol:
+                                    mids.append((t, (float(proj[0]), float(proj[1]), float(proj[2]))))
                 if mids:
                     mids.sort(key=lambda item: item[0])
                     for _, pt in mids:
@@ -993,28 +1163,33 @@ class RoomModel:
             f.outer = weld_ring(f.outer)
             f.holes = [weld_ring(h) for h in f.holes]
 
-        return insertions
+        return out_faces, insertions
+
+    def weld_t_junctions(self, tol_in: Optional[float] = None) -> int:
+        """Weld T-junctions on `self.faces` in place and return insertion count."""
+        welded, count = self._weld_faces(self.faces, tol_in=tol_in)
+        self.faces = welded
+        return count
 
     def to_dxf(self, weld: bool = True) -> ezdxf.document.Drawing:
-        """Build and return an ezdxf R2018 Drawing in inches."""
-        if weld:
-            self.weld_t_junctions()
+        """Build and return an audited ezdxf R2018 Drawing in inches."""
+        export_faces = self._weld_faces(self.faces)[0] if weld else self.faces
 
         doc = ezdxf.new("R2018")
         doc.header["$INSUNITS"] = 1  # Inches
         doc.header["$MEASUREMENT"] = 0  # Imperial
 
-        # Create layers with clean ACI colors
-        seen_layers = {f.layer for f in self.faces}
+        seen_layers = {f.layer for f in export_faces}
         for layer_name in sorted(seen_layers):
             color = _layer_aci(layer_name)
             if layer_name not in doc.layers:
                 doc.layers.add(layer_name, color=color)
 
         msp = doc.modelspace()
-        for f in self.faces:
+        for f in export_faces:
             _write_face_as_polyface(msp, f)
 
+        doc.audit()
         return doc
 
     def save_dxf(self, path: Union[str, Path], weld: bool = True) -> Path:
@@ -1054,6 +1229,21 @@ class RoomModel:
             print(f"[ease_cad] WARNING: {exc}")
             print(f"[ease_cad] Saved DXF only: {dxf_path}")
             return dxf_path, None
+
+
+def _only_polygons(geom):
+    if geom.is_empty:
+        return None
+    if isinstance(geom, Polygon):
+        return geom
+    if isinstance(geom, MultiPolygon):
+        return geom
+    if hasattr(geom, "geoms"):
+        polys = [g for g in geom.geoms if isinstance(g, Polygon) and g.area > 1e-6]
+        if not polys:
+            return None
+        return unary_union(polys)
+    return None
 
 
 def _layer_aci(layer_name: str) -> int:

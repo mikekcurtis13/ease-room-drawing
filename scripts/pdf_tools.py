@@ -12,7 +12,7 @@ Subcommands:
         overlaid using the architectural scale (e.g. 1/8" = 1'-0" -> 0.125).
 
     vectors <set.pdf> <page> [--scale-in-per-ft 0.125] [--min-len-ft 2.0]
-        Extract vector line segments from a vector PDF in feet.
+        Extract vector line, rectangle, and quad edges from a vector PDF in feet.
 
     calibrate --pdf-pts <pts> --known-ft <ft>
         Compute the exact inches-per-foot scale and points-per-foot factor
@@ -25,7 +25,7 @@ import argparse
 import math
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -47,24 +47,23 @@ def _require_fitz():
 
 def cmd_index(pdf_path: Path, thumbs_dir: Optional[Path]) -> int:
     fitz = _require_fitz()
-    doc = fitz.open(str(pdf_path))
-    if thumbs_dir:
-        thumbs_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"=== PDF Sheet Index: {pdf_path.name} ({len(doc)} pages) ===")
-    for i, page in enumerate(doc, start=1):
-        rect = page.rect
-        w_in, h_in = rect.width / 72.0, rect.height / 72.0
-        # Grab title-block / headline text snippets
-        words = page.get_text("text").splitlines()
-        summary = " | ".join(w.strip() for w in words if w.strip())[:140]
-        print(f"Page {i:3d} ({w_in:4.1f}x{h_in:4.1f} in): {summary}")
+    with fitz.open(str(pdf_path)) as doc:
         if thumbs_dir:
-            pix = page.get_pixmap(dpi=60)
-            pix.save(str(thumbs_dir / f"page_{i:03d}.png"))
+            thumbs_dir.mkdir(parents=True, exist_ok=True)
 
-    if thumbs_dir:
-        print(f"Saved thumbnails -> {thumbs_dir}")
+        print(f"=== PDF Sheet Index: {pdf_path.name} ({len(doc)} pages) ===")
+        for i, page in enumerate(doc, start=1):
+            rect = page.rect
+            w_in, h_in = rect.width / 72.0, rect.height / 72.0
+            words = page.get_text("text").splitlines()
+            summary = " | ".join(w.strip() for w in words if w.strip())[:140]
+            print(f"Page {i:3d} ({w_in:4.1f}x{h_in:4.1f} in): {summary}")
+            if thumbs_dir:
+                pix = page.get_pixmap(dpi=60, colorspace=fitz.csRGB, alpha=False)
+                pix.save(str(thumbs_dir / f"page_{i:03d}.png"))
+
+        if thumbs_dir:
+            print(f"Saved thumbnails -> {thumbs_dir}")
     return 0
 
 
@@ -76,22 +75,22 @@ def cmd_render(
     dpi: int,
     grid_step_ft: float,
 ) -> int:
+    if scale_in_per_ft <= 0 or grid_step_ft <= 0:
+        raise SystemExit("--scale-in-per-ft and --grid-ft must be positive.")
+
     fitz = _require_fitz()
-    doc = fitz.open(str(pdf_path))
-    if page_num < 1 or page_num > len(doc):
-        raise SystemExit(f"Page {page_num} out of range (1..{len(doc)}).")
+    with fitz.open(str(pdf_path)) as doc:
+        if page_num < 1 or page_num > len(doc):
+            raise SystemExit(f"Page {page_num} out of range (1..{len(doc)}).")
 
-    page = doc[page_num - 1]
-    pix = page.get_pixmap(dpi=dpi)
-    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    if pix.n == 4:
-        img = img[:, :, :3]
+        page = doc[page_num - 1]
+        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
 
-    # Convert pixel extents to architectural feet using scale_in_per_ft (e.g. 0.125 for 1/8" = 1'-0")
-    w_in = page.rect.width / 72.0
-    h_in = page.rect.height / 72.0
-    w_ft = w_in / scale_in_per_ft
-    h_ft = h_in / scale_in_per_ft
+        w_in = page.rect.width / 72.0
+        h_in = page.rect.height / 72.0
+        w_ft = w_in / scale_in_per_ft
+        h_ft = h_in / scale_in_per_ft
 
     fig, ax = plt.subplots(figsize=(14, 10), dpi=150)
     ax.imshow(img, extent=[0, w_ft, 0, h_ft], origin="upper")
@@ -116,30 +115,51 @@ def cmd_vectors(
     scale_in_per_ft: float,
     min_len_ft: float,
 ) -> int:
+    if scale_in_per_ft <= 0:
+        raise SystemExit("--scale-in-per-ft must be positive.")
+
     fitz = _require_fitz()
-    doc = fitz.open(str(pdf_path))
-    if page_num < 1 or page_num > len(doc):
-        raise SystemExit(f"Page {page_num} out of range (1..{len(doc)}).")
+    with fitz.open(str(pdf_path)) as doc:
+        if page_num < 1 or page_num > len(doc):
+            raise SystemExit(f"Page {page_num} out of range (1..{len(doc)}).")
 
-    page = doc[page_num - 1]
-    h_pts = page.rect.height
-    pts_per_ft = 72.0 * scale_in_per_ft
+        page = doc[page_num - 1]
+        x_orig = page.rect.x0
+        y_top = page.rect.y1
+        pts_per_ft = 72.0 * scale_in_per_ft
 
-    print("x0_ft,y0_ft,x1_ft,y1_ft,length_ft")
-    count = 0
-    for drawing in page.get_drawings():
-        for item in drawing.get("items", []):
-            if item[0] == "l":  # line segment (p1, p2)
-                p1, p2 = item[1], item[2]
-                x0 = p1.x / pts_per_ft
-                y0 = (h_pts - p1.y) / pts_per_ft
-                x1 = p2.x / pts_per_ft
-                y1 = (h_pts - p2.y) / pts_per_ft
-                length = math.hypot(x1 - x0, y1 - y0)
-                if length >= min_len_ft:
-                    print(f"{x0:.3f},{y0:.3f},{x1:.3f},{y1:.3f},{length:.3f}")
-                    count += 1
-    print(f"# Extracted {count} vector segments >= {min_len_ft} ft", file=sys.stderr)
+        def emit_seg(p1, p2) -> Optional[Tuple[float, float, float, float, float]]:
+            x0 = (p1.x - x_orig) / pts_per_ft
+            y0 = (y_top - p1.y) / pts_per_ft
+            x1 = (p2.x - x_orig) / pts_per_ft
+            y1 = (y_top - p2.y) / pts_per_ft
+            length = math.hypot(x1 - x0, y1 - y0)
+            return (x0, y0, x1, y1, length) if length >= min_len_ft else None
+
+        print("x0_ft,y0_ft,x1_ft,y1_ft,length_ft")
+        count = 0
+        for drawing in page.get_drawings():
+            for item in drawing.get("items", []):
+                kind = item[0]
+                pairs: List[Tuple] = []
+                if kind == "l":
+                    pairs.append((item[1], item[2]))
+                elif kind == "re":
+                    r = item[1]
+                    corners = [r.tl, r.tr, r.br, r.bl]
+                    pairs.extend((corners[i], corners[(i + 1) % 4]) for i in range(4))
+                elif kind == "qu":
+                    q = item[1]
+                    corners = [q.ul, q.ur, q.lr, q.ll]
+                    pairs.extend((corners[i], corners[(i + 1) % 4]) for i in range(4))
+
+                for p1, p2 in pairs:
+                    seg = emit_seg(p1, p2)
+                    if seg is not None:
+                        print(f"{seg[0]:.3f},{seg[1]:.3f},{seg[2]:.3f},{seg[3]:.3f},{seg[4]:.3f}")
+                        count += 1
+
+        print(f"# Extracted {count} vector segments >= {min_len_ft} ft", file=sys.stderr)
     return 0
 
 
@@ -169,7 +189,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ren.add_argument("--dpi", type=int, default=200, help="Render DPI (default 200)")
     p_ren.add_argument("--grid-ft", type=float, default=10.0, help="Ruler grid spacing in feet (default 10)")
 
-    p_vec = sub.add_parser("vectors", help="Extract vector line segments in feet")
+    p_vec = sub.add_parser("vectors", help="Extract vector line/rect/quad segments in feet")
     p_vec.add_argument("pdf", help="Path to PDF drawing set")
     p_vec.add_argument("page", type=int, help="1-based page number")
     p_vec.add_argument("--scale-in-per-ft", type=float, default=0.125, help="Scale in inches per foot")

@@ -20,5 +20,6 @@ desktop.ini
 .idea/
 
 # Local working outputs (keep examples/ if committed)
+examples/output/
 *.bak
 *.tmp

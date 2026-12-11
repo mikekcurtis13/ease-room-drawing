@@ -1,5 +1,8 @@
 """Read, write, validate, and calibrate AFMG EASE 5 loudspeaker (.xld) files.
 
+Implements the official AFMG Loudspeaker Data Format XLD (v4.1) quoted-keyword
+CSV specification used by AFMG EASE 5, EASE Focus 3, and d&b ArrayCalc.
+
 Subcommands:
     write <speakers.csv> <out.xld>
         Create an .xld file from a CSV in feet. Required columns:
@@ -8,13 +11,14 @@ Subcommands:
             ver, hor, rot
         OR an aim point in feet:
             aim_x, aim_y, aim_z
-        Optional columns: delay (ms), alignment (ms), gain (dB <= 0), or gains (21 semicolon-separated dB values).
+        Optional columns: delay (ms), alignment (ms), gain (dB <= 0), or gains
+        (21 semicolon-separated dB values), phase (0 or 180), watts.
 
     read <file.xld> [--model <room.dxf|dwg>] [--csv schedule.csv]
-        Parse an .xld file (from EASE, EASE Focus, or ArrayCalc) and print a
-        speaker schedule in feet: position, height, aiming, floor intersection.
-        With --model, checks whether each box is inside the room and names the
-        AUDIENCE face its acoustic axis hits.
+        Parse an AFMG .xld file and print a speaker schedule in feet: position,
+        height, aiming, floor intersection. With --model, checks room containment
+        (3-ray parity) and reports the first AUDIENCE face hit (accounting for
+        structural occlusion).
 
     calibrate <out.xld> --speaker "<GLL display name>"
         Write 5 labelled test loudspeakers to verify the Ver/Hor/Rot = 0
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import math
 import re
 import sys
@@ -49,6 +54,20 @@ CONVENTION_CONFIRMED: bool = False
 FT_TO_M = 0.3048
 M_TO_FT = 1.0 / FT_TO_M
 
+LENGTH_UNIT_TO_M = {
+    "m": 1.0,
+    "meter": 1.0,
+    "meters": 1.0,
+    "ft": FT_TO_M,
+    "foot": FT_TO_M,
+    "feet": FT_TO_M,
+    "in": 0.0254,
+    "inch": 0.0254,
+    "inches": 0.0254,
+    "cm": 0.01,
+    "mm": 0.001,
+}
+
 # 21 standard 1/3-octave center frequencies (100 Hz to 10 kHz)
 THIRD_OCTAVE_BANDS = [
     100, 125, 160, 200, 250, 315, 400, 500, 630, 800,
@@ -69,6 +88,8 @@ class Speaker:
     delay_ms: float = 0.0
     alignment_ms: float = 0.0
     gains_db: List[float] = field(default_factory=lambda: [0.0] * 21)
+    phase: int = 0
+    watts: float = 0.0
 
     @property
     def x_ft(self) -> float:
@@ -104,10 +125,7 @@ def angles_to_direction(ver_deg: float, hor_deg: float) -> Tuple[float, float, f
     az_rad = math.radians(HOR_ZERO_AZIMUTH_DEG + HOR_SIGN * hor_deg)
     el_rad = math.radians(VER_SIGN * ver_deg)
     cos_el = math.cos(el_rad)
-    dx = cos_el * math.cos(az_rad)
-    dy = cos_el * math.sin(az_rad)
-    dz = math.sin(el_rad)
-    return (dx, dy, dz)
+    return (cos_el * math.cos(az_rad), cos_el * math.sin(az_rad), math.sin(el_rad))
 
 
 def aim_point_to_angles(
@@ -171,36 +189,33 @@ def validate_speakers(speakers: Sequence[Speaker]) -> None:
 
 
 def write_xld(speakers: Sequence[Speaker], out_path: Union[str, Path]) -> Path:
-    """Validate and write a list of Speakers to an AFMG plain-text .xld file."""
+    """Validate and write Speakers to an official AFMG XLD v4.1 file (metres)."""
     validate_speakers(speakers)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     lines: List[str] = [
-        "[File]",
-        "Format=EASE_XLD",
-        "Version=1.0",
-        "Units=m",
-        f"Count={len(speakers)}",
+        '"FileType","Loudspeakers"',
+        '"Format",4.1',
+        '"LengthUnit","m"',
         "",
     ]
 
-    for idx, sp in enumerate(speakers, start=1):
-        gains_str = " ".join(f"{g:.2f}" for g in sp.gains_db)
+    for sp in speakers:
+        total_us = int(round((sp.delay_ms + sp.alignment_ms) * 1000.0))
+        d_ms = total_us // 1000 if total_us >= 0 else -((-total_us) // 1000)
+        d_us = total_us - d_ms * 1000
+        gains_csv = ",".join(f"{g:.2f}" for g in sp.gains_db)
         lines.extend(
             [
-                f"[Loudspeaker {idx}]",
-                f"Label={sp.label}",
-                f"Model={sp.speaker}",
-                f"X={sp.x_m:.4f}",
-                f"Y={sp.y_m:.4f}",
-                f"Z={sp.z_m:.4f}",
-                f"Ver={sp.ver_deg:.3f}",
-                f"Hor={sp.hor_deg:.3f}",
-                f"Rot={sp.rot_deg:.3f}",
-                f"Delay={sp.delay_ms:.3f}",
-                f"Alignment={sp.alignment_ms:.3f}",
-                f"Gains={gains_str}",
+                f'"Label","{sp.label}"',
+                f'"Position",{sp.x_m:.4f},{sp.y_m:.4f},{sp.z_m:.4f}',
+                f'"Ver/Hor/Rot",{sp.ver_deg:.3f},{sp.hor_deg:.3f},{sp.rot_deg:.3f}',
+                f'"Speaker","{sp.speaker}"',
+                f'"Delay/Align",{d_ms},{d_us}',
+                f'"dB 1m",{gains_csv}',
+                f'"Phase",{int(sp.phase)}',
+                f'"Watts",{sp.watts:.2f}',
                 "",
             ]
         )
@@ -210,49 +225,48 @@ def write_xld(speakers: Sequence[Speaker], out_path: Union[str, Path]) -> Path:
 
 
 def read_xld(path: Union[str, Path]) -> List[Speaker]:
-    """Parse an AFMG .xld file (supports standard EASE, Focus, and ArrayCalc variants)."""
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    speakers: List[Speaker] = []
-    cur: Optional[Dict[str, str]] = None
+    """Parse an AFMG XLD (v4.0 / v4.1) loudspeaker file.
 
-    def flush(block: Optional[Dict[str, str]]) -> None:
+    Respects `"LengthUnit"` (m, ft, in, cm, mm) and converts coordinates to metres.
+    """
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    unit_scale_m = 1.0
+    speakers: List[Speaker] = []
+    cur: Optional[Dict[str, List[str]]] = None
+
+    def flush(block: Optional[Dict[str, List[str]]]) -> None:
         if not block:
             return
-        label = block.get("label") or block.get("name") or block.get("id")
-        model = block.get("model") or block.get("speaker") or block.get("gll") or block.get("type")
+        label = (block.get("label") or [""])[0].strip()
+        model = (block.get("speaker") or block.get("model") or [""])[0].strip()
         if not label and not model:
             return
 
-        if "position" in block:
-            parts = re.split(r"[,\s;]+", block["position"].strip())
-            x_m, y_m, z_m = float(parts[0]), float(parts[1]), float(parts[2])
-        else:
-            x_m = float(block.get("x", "0"))
-            y_m = float(block.get("y", "0"))
-            z_m = float(block.get("z", "0"))
+        pos_vals = block.get("position", ["0", "0", "0"])
+        x_m = float(pos_vals[0]) * unit_scale_m
+        y_m = float(pos_vals[1]) * unit_scale_m
+        z_m = float(pos_vals[2]) * unit_scale_m
 
-        if "angles" in block:
-            parts = re.split(r"[,\s;]+", block["angles"].strip())
-            ver, hor, rot = float(parts[0]), float(parts[1]), float(parts[2])
-        else:
-            ver = float(block.get("ver", block.get("vertical", "0")))
-            hor = float(block.get("hor", block.get("horizontal", "0")))
-            rot = float(block.get("rot", block.get("rotation", "0")))
+        ang_vals = block.get("ver/hor/rot", ["0", "0", "0"])
+        ver = float(ang_vals[0])
+        hor = float(ang_vals[1])
+        rot = float(ang_vals[2]) if len(ang_vals) > 2 else 0.0
 
-        delay = float(block.get("delay", "0"))
-        alignment = float(block.get("alignment", "0"))
+        da_vals = block.get("delay/align", ["0", "0"])
+        delay_ms = float(da_vals[0]) + (float(da_vals[1]) / 1000.0 if len(da_vals) > 1 else 0.0)
 
-        gains_raw = block.get("gains") or block.get("gain") or block.get("level")
-        if gains_raw:
-            vals = [float(v) for v in re.split(r"[,\s;]+", gains_raw.strip()) if v]
-            if len(vals) == 1:
-                gains = [vals[0]] * 21
-            elif len(vals) == 21:
-                gains = vals
-            else:
-                raise ValueError(f"Speaker '{label}': expected 1 or 21 gain values, got {len(vals)}.")
+        db_vals = block.get("db 1m")
+        if db_vals:
+            gains = [float(v) for v in db_vals if v.strip() != ""]
+            if len(gains) == 1:
+                gains = gains * 21
+            elif len(gains) != 21:
+                raise ValueError(f"Speaker '{label}': expected 21 'dB 1m' values, got {len(gains)}.")
         else:
             gains = [0.0] * 21
+
+        phase = int(float((block.get("phase") or ["0"])[0]))
+        watts = float((block.get("watts") or ["0"])[0])
 
         speakers.append(
             Speaker(
@@ -264,24 +278,38 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
                 ver_deg=ver,
                 hor_deg=hor,
                 rot_deg=rot,
-                delay_ms=delay,
-                alignment_ms=alignment,
+                delay_ms=delay_ms,
+                alignment_ms=0.0,
                 gains_db=gains,
+                phase=phase,
+                watts=watts,
             )
         )
 
     for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(";") or line.startswith("#"):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(";") or stripped.startswith("#"):
             continue
-        if line.startswith("[") and line.endswith("]"):
+        row = next(csv.reader(io.StringIO(stripped)))
+        if not row:
+            continue
+        key = row[0].strip().lower()
+        vals = [c.strip() for c in row[1:]]
+
+        if key == "lengthunit" and vals:
+            u = vals[0].lower()
+            if u not in LENGTH_UNIT_TO_M:
+                raise ValueError(f"Unsupported XLD LengthUnit '{vals[0]}'.")
+            unit_scale_m = LENGTH_UNIT_TO_M[u]
+        elif key in ("filetype", "format"):
+            continue
+        elif key == "label":
             flush(cur)
-            sec = line[1:-1].strip().lower()
-            cur = {} if ("loudspeaker" in sec or "speaker" in sec or sec.startswith("ls")) else None
-            continue
-        if cur is not None and "=" in line:
-            k, v = line.split("=", 1)
-            cur[k.strip().lower()] = v.strip()
+            cur = {"label": vals}
+        else:
+            if cur is None:
+                cur = {}
+            cur[key] = vals
 
     flush(cur)
     return speakers
@@ -329,12 +357,14 @@ def read_speakers_csv(csv_path: Union[str, Path]) -> List[Speaker]:
                 alignment = float(row.get("alignment") or 0.0)
 
                 if row.get("gains"):
-                    g_vals = [float(v) for v in re.split(r"[;\s]+", row["gains"]) if v]
-                    gains = g_vals
+                    gains = [float(v) for v in re.split(r"[;\s]+", row["gains"]) if v]
                 elif row.get("gain"):
                     gains = [float(row["gain"])] * 21
                 else:
                     gains = [0.0] * 21
+
+                phase = int(float(row.get("phase") or 0))
+                watts = float(row.get("watts") or 0.0)
 
                 speakers.append(
                     Speaker(
@@ -349,6 +379,8 @@ def read_speakers_csv(csv_path: Union[str, Path]) -> List[Speaker]:
                         delay_ms=delay,
                         alignment_ms=alignment,
                         gains_db=gains,
+                        phase=phase,
+                        watts=watts,
                     )
                 )
             except Exception as exc:
@@ -387,18 +419,25 @@ def _ray_triangle_intersect(
 
 
 def _point_inside_shell(pt_in: np.ndarray, structural_faces) -> bool:
-    """Check if 3D point (inches) is inside a closed shell using ray parity."""
-    # Use a slightly skewed ray to avoid hitting edges/vertices
-    ray_dir = np.array([0.81923192, 0.43192837, 0.37718291], dtype=float)
-    ray_dir /= np.linalg.norm(ray_dir)
-    hits = 0
-    for f in structural_faces:
-        arr = np.asarray(f.vertices, dtype=float)
-        for i0, i1, i2 in f.triangles:
-            t = _ray_triangle_intersect(pt_in, ray_dir, arr[i0], arr[i1], arr[i2])
-            if t is not None:
-                hits += 1
-    return (hits % 2) == 1
+    """Check if 3D point (inches) is inside a closed shell using 3-ray majority parity."""
+    rays = [
+        np.array([0.81923192, 0.43192837, 0.37718291], dtype=float),
+        np.array([-0.31741291, 0.87123981, 0.37412911], dtype=float),
+        np.array([0.27182818, -0.41421356, 0.86858896], dtype=float),
+    ]
+    inside_votes = 0
+    for r in rays:
+        ray_dir = r / np.linalg.norm(r)
+        hits = 0
+        for f in structural_faces:
+            arr = np.asarray(f.vertices, dtype=float)
+            for i0, i1, i2 in f.triangles:
+                t = _ray_triangle_intersect(pt_in, ray_dir, arr[i0], arr[i1], arr[i2])
+                if t is not None:
+                    hits += 1
+        if (hits % 2) == 1:
+            inside_votes += 1
+    return inside_votes >= 2
 
 
 def _load_room_faces(model_path: Union[str, Path]):
@@ -406,16 +445,23 @@ def _load_room_faces(model_path: Union[str, Path]):
     if str(SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPT_DIR))
     import ezdxf
-    from check_model import _convert_dwg_to_temp_dxf, _extract_polyface
+    from check_model import _extract_polyface
+    from ease_cad import convert_dwg_to_temp_dxf
 
     src = Path(model_path)
     tmp_ctx = None
     try:
         if src.suffix.lower() == ".dwg":
-            dxf_path, tmp_ctx = _convert_dwg_to_temp_dxf(src)
+            dxf_path, tmp_ctx = convert_dwg_to_temp_dxf(src)
         else:
             dxf_path = src
         doc = ezdxf.readfile(str(dxf_path))
+        ins = int(doc.header.get("$INSUNITS", 1))
+        if ins != 1:
+            print(
+                f"[xld] WARNING: Room model $INSUNITS={ins} (expected 1 = inches).",
+                file=sys.stderr,
+            )
         faces = []
         for ent in doc.modelspace():
             if ent.dxftype() == "POLYLINE" and ent.is_poly_face_mesh:
@@ -432,7 +478,7 @@ def analyze_speakers(
     speakers: Sequence[Speaker],
     model_path: Optional[Union[str, Path]] = None,
 ) -> List[Dict[str, str]]:
-    """Produce a schedule (in feet) with floor aim landing and optional room/audience hit check."""
+    """Produce a schedule (in feet) with floor aim landing, containment, and occluded audience hit."""
     structural_faces = []
     audience_faces = []
     if model_path is not None:
@@ -443,12 +489,14 @@ def analyze_speakers(
     rows: List[Dict[str, str]] = []
     for sp in speakers:
         d = np.array(angles_to_direction(sp.ver_deg, sp.hor_deg), dtype=float)
-        # Floor intersection at Z = 0
-        if d[2] < -1e-6 and sp.z_ft > 0:
-            t_floor = -sp.z_ft / d[2]
-            fx = sp.x_ft + t_floor * d[0]
-            fy = sp.y_ft + t_floor * d[1]
-            floor_hit = f"({fx:.1f}, {fy:.1f})"
+        if d[2] < -1e-6:
+            if sp.z_ft > 0:
+                t_floor = -sp.z_ft / d[2]
+                fx = sp.x_ft + t_floor * d[0]
+                fy = sp.y_ft + t_floor * d[1]
+                floor_hit = f"({fx:.1f}, {fy:.1f})"
+            else:
+                floor_hit = "below_floor"
         else:
             floor_hit = "above_horizon"
 
@@ -456,19 +504,35 @@ def analyze_speakers(
         aud_hit = "N/A"
         if model_path is not None:
             pos_in = np.array([sp.x_ft * 12.0, sp.y_ft * 12.0, sp.z_ft * 12.0], dtype=float)
-            inside = _point_inside_shell(pos_in, structural_faces) if structural_faces else False
-            inside_str = "YES" if inside else "NO"
+            if structural_faces:
+                inside = _point_inside_shell(pos_in, structural_faces)
+                inside_str = "YES" if inside else "NO"
 
-            best_t = float("inf")
-            best_layer = "NONE"
+            # Find nearest audience hit AND nearest blocking structural hit
+            best_aud_t = float("inf")
+            best_aud_layer = "NONE"
             for f in audience_faces:
                 arr = np.asarray(f.vertices, dtype=float)
                 for i0, i1, i2 in f.triangles:
                     t = _ray_triangle_intersect(pos_in, d, arr[i0], arr[i1], arr[i2])
-                    if t is not None and t < best_t:
-                        best_t = t
-                        best_layer = f.layer
-            aud_hit = best_layer
+                    if t is not None and t < best_aud_t:
+                        best_aud_t = t
+                        best_aud_layer = f.layer
+
+            best_struct_t = float("inf")
+            best_struct_layer = ""
+            for f in structural_faces:
+                arr = np.asarray(f.vertices, dtype=float)
+                for i0, i1, i2 in f.triangles:
+                    t = _ray_triangle_intersect(pos_in, d, arr[i0], arr[i1], arr[i2])
+                    if t is not None and t < best_struct_t:
+                        best_struct_t = t
+                        best_struct_layer = f.layer
+
+            if best_aud_layer != "NONE" and best_struct_t < best_aud_t - 0.5:
+                aud_hit = f"OCCLUDED ({best_struct_layer})"
+            else:
+                aud_hit = best_aud_layer
 
         rows.append(
             {

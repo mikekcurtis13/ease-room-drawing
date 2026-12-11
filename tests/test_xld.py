@@ -132,6 +132,61 @@ def test_validation_rejects_bad_rows():
 
 def test_calibrate_writes_five_boxes(tmp_path: Path):
     out = write_calibration_xld(tmp_path / "cal.xld", "TestBox-12")
+    text = out.read_text(encoding="ascii")
+    assert '"FileType","Loudspeakers"' in text
+    assert '"Format",4.1' in text
     boxes = read_xld(out)
     assert len(boxes) == 5
     assert all(b.speaker == "TestBox-12" for b in boxes)
+
+
+def test_official_afmg_xld_v41_fixture_and_units(tmp_path: Path):
+    """Parse an authentic AFMG XLD v4.1 file with feet units and ';' comments."""
+    xld_file = tmp_path / "afmg_fixture.xld"
+    gains = ",".join(["-6"] * 21)
+    xld_file.write_text(
+        '; Exported from AFMG EASE 5\n'
+        '"FileType","Loudspeakers"\n'
+        '"Format",4.1\n'
+        '"LengthUnit","ft"\n\n'
+        '"Label","Delay L"\n'
+        '"Position",-10.0,-25.0,15.0\n'
+        '"Ver/Hor/Rot",-12.5,5.0,0\n'
+        '"Speaker","AL-4"\n'
+        '"Delay/Align",12,500\n'
+        f'"dB 1m",{gains}\n'
+        '"Phase",0\n'
+        '"Watts",0\n',
+        encoding="utf-8",
+    )
+    boxes = read_xld(xld_file)
+    assert len(boxes) == 1
+    sp = boxes[0]
+    assert sp.label == "Delay L"
+    assert sp.speaker == "AL-4"
+    assert abs(sp.x_ft - (-10.0)) < 1e-4
+    assert abs(sp.y_ft - (-25.0)) < 1e-4
+    assert abs(sp.z_ft - 15.0) < 1e-4
+    assert abs(sp.delay_ms - 12.5) < 1e-4
+    assert sp.gains_db == [-6.0] * 21
+
+
+def test_structural_occlusion_blocks_audience_hit(tmp_path: Path):
+    """A speaker aiming through a solid wall at an audience area must report OCCLUDED."""
+    from ease_cad import RoomModel
+
+    m = RoomModel(units="ft")
+    outline = [(-20, -40), (20, -40), (20, 10), (-20, 10)]
+    m.floor(outline, z=0.0)
+    m.ceiling(outline, z=20.0)
+    m.walls_around(outline, z_bottom=0.0, z_top=20.0)
+    # Partition wall at y = -15 blocking speaker at y = 0 from audience at y = -30
+    m.wall((-20, -15), (20, -15), 0.0, 20.0, layer="SOFFIT", normal=(0, 1, 0))
+    m.audience([(-15, -35), (15, -35), (15, -20), (-15, -20)], z=0.0, layer="AUDIENCE")
+    room_dxf = tmp_path / "occluded.dxf"
+    m.save_dxf(room_dxf)
+
+    ver, hor = aim_point_to_angles((0.0, 0.0, 10.0), (0.0, -30.0, 0.0))
+    sp = Speaker("BLOCKED_1", "Box-10", 0.0, 0.0, 10.0 * 0.3048, ver_deg=ver, hor_deg=hor)
+    rows = analyze_speakers([sp], model_path=room_dxf)
+    assert rows[0]["audience_hit"] == "OCCLUDED (SOFFIT)"

@@ -23,3 +23,15 @@ pdf = [
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.setuptools]
+package-dir = { "" = "scripts" }
+py-modules = [
+    "ease_cad",
+    "check_model",
+    "merge_coplanar",
+    "inspect_cad",
+    "pdf_tools",
+    "skp_to_dxf",
+    "xld",
+]

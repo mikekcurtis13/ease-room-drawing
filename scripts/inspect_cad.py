@@ -1,81 +1,66 @@
 """Inspect client architectural DWGs and DXFs for EASE room modeling.
 
 Subcommands:
-    survey <file.dxf|dwg>
+    survey <file.dxf|dwg> [--explode-blocks]
         Summarize units, extents, layers, entity types, and INSERT blocks.
 
     plot <file.dxf|dwg> <out.png> [--layers A,B] [--explode-blocks] [--units ft]
         Render a 2D plan plot with a coordinate grid in feet (explodes Revit
-        view blocks automatically when --explode-blocks is set).
+        view blocks when --explode-blocks is set).
 
-    walls <file.dxf|dwg> --layers A-WALL,WALLS [--explode-blocks]
-        Dump wall line/polyline segment coordinates in feet.
+    walls <file.dxf|dwg> [--layers A-WALL,WALLS] [--explode-blocks]
+        Dump wall line/polyline/arc segment coordinates in feet (proper CSV).
 
     text <file.dxf|dwg> [--pattern "CLG|EL\\.|AFF|STAGE|TOS"] [--explode-blocks]
-        Extract TEXT, MTEXT, and DIMENSION annotations with coordinates.
+        Extract TEXT, MTEXT, and DIMENSION annotations (expanding "<>") with coordinates.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import math
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 from collections import Counter
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import ezdxf
 import matplotlib
 
 matplotlib.use("Agg")
+from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ease_cad import UNIT_TO_INCHES, find_oda_converter
+from ease_cad import UNIT_TO_INCHES, convert_dwg_to_temp_dxf
 
 INSUNITS_MAP = {
-    0: ("unitless", 1.0),
     1: ("in", 1.0 / 12.0),
     2: ("ft", 1.0),
     4: ("mm", 1.0 / 304.8),
     5: ("cm", 1.0 / 30.48),
     6: ("m", 1.0 / 0.3048),
+    21: ("us_ft", 1.0),
 }
 
 
-def _open_cad(path: Path) -> Tuple[ezdxf.document.Drawing, Optional[tempfile.TemporaryDirectory]]:
+def _open_cad(path: Path):
     if path.suffix.lower() != ".dwg":
         return ezdxf.readfile(str(path)), None
-
-    oda = find_oda_converter()
-    if oda is None:
-        raise FileNotFoundError(
-            "ODA File Converter is required to read .dwg files. "
-            "Install ODA File Converter or export the file as .dxf."
-        )
-    tmp = tempfile.TemporaryDirectory(prefix="ease_inspect_")
-    in_dir = Path(tmp.name) / "in"
-    out_dir = Path(tmp.name) / "out"
-    in_dir.mkdir()
-    out_dir.mkdir()
-    shutil.copy2(path, in_dir / path.name)
-    cmd = [str(oda), str(in_dir), str(out_dir), "ACAD2018", "DXF", "0", "1", "*.dwg"]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    dxf_out = out_dir / (path.stem + ".dxf")
-    if res.returncode != 0 or not dxf_out.is_file():
+    dxf_out, tmp = convert_dwg_to_temp_dxf(path)
+    try:
+        return ezdxf.readfile(str(dxf_out)), tmp
+    except Exception:
         tmp.cleanup()
-        raise RuntimeError(f"ODA conversion failed: {res.stderr or res.stdout}")
-    return ezdxf.readfile(str(dxf_out)), tmp
+        raise
 
 
 def _iter_entities(msp, explode_blocks: bool = False, max_depth: int = 4):
-    """Yield entities from modelspace, recursively exploding INSERT blocks (e.g. Revit views)."""
     def _walk(entities, depth: int):
         for ent in entities:
             if explode_blocks and ent.dxftype() == "INSERT" and depth < max_depth:
@@ -94,7 +79,14 @@ def _scale_to_feet(doc: ezdxf.document.Drawing, override: Optional[str]) -> Tupl
         key = override.lower()
         return key, UNIT_TO_INCHES[key] / 12.0
     ins = int(doc.header.get("$INSUNITS", 0))
-    return INSUNITS_MAP.get(ins, ("in (assumed)", 1.0 / 12.0))
+    if ins in INSUNITS_MAP:
+        return INSUNITS_MAP[ins]
+    print(
+        f"[inspect_cad] WARNING: $INSUNITS={ins} (unitless/unknown); assuming inches. "
+        "Pass --units to override.",
+        file=sys.stderr,
+    )
+    return ("in (assumed)", 1.0 / 12.0)
 
 
 def _extract_2d_segments(
@@ -102,8 +94,11 @@ def _extract_2d_segments(
     scale_ft: float,
     layer_filter: Optional[set] = None,
 ) -> List[Tuple[str, Tuple[float, float], Tuple[float, float]]]:
-    """Extract 2D line segments (layer, (x0, y0), (x1, y1)) in feet."""
+    """Extract 2D WCS line segments (including flattened arcs/circles/bulges) in feet."""
     segs: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
+    # Chord sagitta tolerance ~0.1 ft in native units
+    sagitta = 0.1 / max(scale_ft, 1e-6)
+
     for ent in entities:
         layer = ent.dxf.layer
         if layer_filter and layer.upper() not in layer_filter:
@@ -114,17 +109,31 @@ def _extract_2d_segments(
             e = ent.dxf.end
             segs.append((layer, (s.x * scale_ft, s.y * scale_ft), (e.x * scale_ft, e.y * scale_ft)))
         elif t == "LWPOLYLINE":
-            pts = [(p[0] * scale_ft, p[1] * scale_ft) for p in ent.get_points("xy")]
-            for i in range(len(pts) - 1):
-                segs.append((layer, pts[i], pts[i + 1]))
-            if ent.closed and len(pts) >= 3:
-                segs.append((layer, pts[-1], pts[0]))
-        elif t == "POLYLINE" and not ent.is_poly_face_mesh:
-            pts = [(v.dxf.location.x * scale_ft, v.dxf.location.y * scale_ft) for v in ent.vertices]
-            for i in range(len(pts) - 1):
-                segs.append((layer, pts[i], pts[i + 1]))
-            if ent.is_closed and len(pts) >= 3:
-                segs.append((layer, pts[-1], pts[0]))
+            # Use WCS vertices (handles mirrored OCS extrusion=(0,0,-1)) and flatten bulges
+            has_bulge = any(abs(p[4]) > 1e-9 for p in ent.get_points("xyseb"))
+            if has_bulge:
+                ocs = ent.ocs()
+                pts = [ocs.to_wcs(p) for p in ent.flattening(sagitta)]
+                pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in pts]
+            else:
+                pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in ent.vertices_in_wcs()]
+                if ent.closed and len(pts_ft) >= 3:
+                    pts_ft.append(pts_ft[0])
+            for i in range(len(pts_ft) - 1):
+                segs.append((layer, pts_ft[i], pts_ft[i + 1]))
+        elif t == "POLYLINE" and (ent.is_2d_polyline or ent.is_3d_polyline):
+            pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in ent.points_in_wcs()]
+            if ent.is_closed and len(pts_ft) >= 3:
+                pts_ft.append(pts_ft[0])
+            for i in range(len(pts_ft) - 1):
+                segs.append((layer, pts_ft[i], pts_ft[i + 1]))
+        elif t in ("ARC", "CIRCLE"):
+            try:
+                pts_ft = [(p.x * scale_ft, p.y * scale_ft) for p in ent.flattening(sagitta)]
+                for i in range(len(pts_ft) - 1):
+                    segs.append((layer, pts_ft[i], pts_ft[i + 1]))
+            except Exception:
+                continue
     return segs
 
 
@@ -175,8 +184,9 @@ def cmd_plot(
             return 1
 
         fig, ax = plt.subplots(figsize=(12, 10), dpi=150)
-        for _, a, b in segs:
-            ax.plot([a[0], b[0]], [a[1], b[1]], color="#1E293B", linewidth=0.5, alpha=0.85)
+        lc = LineCollection([(a, b) for _, a, b in segs], colors="#1E293B", linewidths=0.5, alpha=0.85)
+        ax.add_collection(lc)
+        ax.autoscale()
         ax.set_aspect("equal", adjustable="datalim")
         ax.grid(True, which="both", linestyle="--", alpha=0.4)
         ax.set_xlabel("X (ft)")
@@ -200,16 +210,31 @@ def cmd_walls(path: Path, layers: Optional[str], explode_blocks: bool, units: Op
         lfilter = {s.strip().upper() for s in layers.split(",") if s.strip()} if layers else None
         ents = _iter_entities(doc.modelspace(), explode_blocks=explode_blocks)
         segs = _extract_2d_segments(ents, scale_ft, layer_filter=lfilter)
-        print(f"layer,x0_ft,y0_ft,x1_ft,y1_ft,length_ft")
+        writer = csv.writer(sys.stdout)
+        writer.writerow(["layer", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "length_ft"])
         for lyr, a, b in segs:
-            length = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
             if length < 0.1:
                 continue
-            print(f"{lyr},{a[0]:.3f},{a[1]:.3f},{b[0]:.3f},{b[1]:.3f},{length:.3f}")
+            writer.writerow([lyr, f"{a[0]:.3f}", f"{a[1]:.3f}", f"{b[0]:.3f}", f"{b[1]:.3f}", f"{length:.3f}"])
         return 0
     finally:
         if tmp:
             tmp.cleanup()
+
+
+def _format_dimension_text(ent, scale_ft: float) -> str:
+    raw = (ent.dxf.text or "").strip()
+    try:
+        meas_ft = ent.get_measurement() * scale_ft
+        meas_str = f"{meas_ft:.2f} ft"
+    except Exception:
+        meas_str = ""
+    if not raw or raw == "<>":
+        return meas_str
+    if "<>" in raw and meas_str:
+        return raw.replace("<>", meas_str)
+    return raw
 
 
 def cmd_text(path: Path, pattern: Optional[str], explode_blocks: bool, units: Optional[str]) -> int:
@@ -232,7 +257,7 @@ def cmd_text(path: Path, pattern: Optional[str], explode_blocks: bool, units: Op
                 ins = ent.dxf.insert
                 pos = (ins.x * scale_ft, ins.y * scale_ft)
             elif t == "DIMENSION":
-                text_val = ent.dxf.text or f"{ent.get_measurement() * scale_ft:.2f} ft"
+                text_val = _format_dimension_text(ent, scale_ft)
                 dp = ent.dxf.defpoint
                 pos = (dp.x * scale_ft, dp.y * scale_ft)
             else:

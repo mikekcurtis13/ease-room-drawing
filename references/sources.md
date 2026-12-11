@@ -92,12 +92,12 @@ Client SketchUp or Revit 3D exports usually arrive as hundreds or thousands of `
 
 ---
 
-## 7. Venues With No Drawings (USGS Lidar + Esri Aerial)
+## 7. Venues With No Drawings (Google Maps / Earth + USGS Lidar + Esri Aerial)
 
-When a client has no architectural drawings (common for outdoor amphitheaters, stadiums, ballparks, and older civic venues):
+When a client has no architectural drawings (common for outdoor amphitheaters, stadiums, ballparks, churches, and older civic venues):
 
-1. **Footprint from Esri World Imagery / aerials:**
-   - Measure the building or stadium footprint, field centerline, seating bowl edges, and press-box/canopy overhangs in a GIS viewer (QGIS, Google Earth Pro, or Esri World Imagery tiles).
+1. **Footprint from Google Maps / Google Earth / Esri Aerials:**
+   - Measure the building or stadium footprint, field centerline, seating bowl edges, and press-box/canopy overhangs in Google Maps (Measure Distance), Google Earth Pro (`.kml` / `.kmz` polygons), or Esri World Imagery tiles.
    - Establish a local tangent plane origin at midfield or downstage center and rotate the field/stage axis to `+Y`.
 2. **Elevations from USGS 3DEP Lidar (`.laz` / `.las` / 1 m DEM):**
    - Download the covering tile from the [USGS National Map](https://apps.nationalmap.gov/downloader/) (1-meter DEM GeoTIFF for ground/bowl terrain, or LPC `.laz` point cloud for grandstand steps, roof eaves, canopy heights, and light towers).
@@ -108,12 +108,15 @@ When a client has no architectural drawings (common for outdoor amphitheaters, s
 
 ---
 
-## 8. EASE Focus `.fc3` Projects
+## 8. Other Architect, Electrician & Integrator Formats
 
-An EASE Focus 3 `.fc3` file is a ZIP archive containing XML project data (audience zones, venue cross-section/2D/3D geometry, and loudspeaker array positions/angles).
-
-1. Inspect the `.fc3` archive (`unzip -l project.fc3` or Python `zipfile`) to read the XML definitions for:
-   - Audience area polygons and elevations (convert metres → feet).
-   - Array hang points (`X, Y, Z`), horizontal/vertical aiming, and box splay angles.
-2. Note that EASE Focus models are typically simplified 2.5D listening planes without full walls/ceilings — combine the Focus audience geometry with architectural drawings (or aerial/lidar bounds) to build the complete closed 3D room in `ease_cad.py`.
-3. Export loudspeakers from EASE Focus directly as `.xld` (or convert coordinates into a CSV and run `scripts/xld.py write`) so the speakers land in the exact same coordinate frame when loaded into EASE 5 via **FILE > PROJECT > ADD**.
+- **BIM & 3D Exports (Revit `.rvt`, IFC `.ifc`, Navisworks `.nwd`/`.fbx`, Rhino `.3dm`, `.dae`/`.stl`/`.obj`):**
+  - Ask the architect/GC for a **3D DXF/DWG** (surfaces/polyface meshes) or **OBJ** export filtered to walls, floors, ceilings, glazing, and balconies (hide furniture, MEP ducts, and structural steel).
+  - Run `scripts/skp_to_dxf.py` on `.obj` exports and `scripts/merge_coplanar.py` on any triangle-soup DXF/DWG to collapse facets into one polyface per flat surface.
+- **Electrical / MEP / Lighting / Rigging Drawings (`E-` / `M-` / `S-` sheets):**
+  - Electrical Reflected Ceiling Plans (RCPs) and structural steel plans often carry the **exact ceiling cloud heights, soffit drops, truss/bar-joist trim heights, and catwalk elevations** missing from architectural floor plans. Cross-check `AFF` (Above Finished Floor) tags via `inspect_cad.py text` or `pdf_tools.py render`.
+- **Integrator Acoustic Projects (EASE Focus `.fc3`, d&b ArrayCalc, L-Acoustics Soundvision):**
+  - **EASE Focus `.fc3`** is a ZIP archive containing XML audience polygons and array coordinates/angles; export loudspeakers as `.xld` (or convert coordinates to CSV → `scripts/xld.py write`).
+  - **ArrayCalc** exports AFMG `.xld` natively (readable directly by `scripts/xld.py read`).
+  - **Soundvision** exports `.dxf` room geometry (run through `scripts/merge_coplanar.py`) and text/CSV speaker tables (convert to CSV → `scripts/xld.py write`).
+  - **EASE 5 `.eprj`** files are encrypted — ask the integrator for `.dxf`/`.dwg` room export + `.xld` loudspeaker export.
