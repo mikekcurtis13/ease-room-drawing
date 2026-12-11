@@ -21,7 +21,7 @@ This repository follows the open **Agent Skills** format (`SKILL.md` at the repo
 
 ```bash
 # Clone into your agent's skills directory (example: Claude Code global skills)
-git clone https://github.com/<your-org>/ease-room-drawing.git ~/.claude/skills/ease-room-model
+git clone https://github.com/mikekcurtis13/ease-room-drawing.git ~/.claude/skills/ease-room-model
 
 # Or install Python dependencies in a virtual environment
 cd ease-room-drawing
