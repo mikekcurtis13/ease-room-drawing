@@ -4,9 +4,13 @@ description: >
   Build clean 3D room models (.dwg / .dxf) for AFMG EASE 5 and read/write EASE
   loudspeaker files (.xld) from architectural DWGs, DXFs, PDF drawing sets,
   scans, site photos, SketchUp files, civil drawings, USGS lidar + aerial
-  imagery, or EASE Focus (.fc3) projects. Use whenever creating, cleaning,
-  converting, or revising a venue acoustic model for EASE 5 or exchanging
-  loudspeaker positions and aiming via .xld.
+  imagery, or EASE Focus (.fc3) projects. Use it whenever someone asks for a
+  "DWG for EASE", an "EASE model", a "3D model to import into EASE", or "build
+  a DWG from these drawings/PDFs/photos", or wants a venue (church, gym,
+  auditorium, theater, arena, stadium) modelled for acoustic simulation, even
+  if EASE isn't named. Also use it to clean up a model that is triangle soup,
+  to merge faces, to re-origin a model or convert its units, to add audience
+  planes, or to make, import, or check an .xld speaker file.
 ---
 
 # EASE 5 Room Model & Loudspeaker Skill
@@ -27,6 +31,7 @@ Turn architectural drawings, PDFs, scans, SketchUp models, lidar/aerial data, or
 - **Optional:**
   - `pymupdf` (`pip install pymupdf`) — required for `scripts/pdf_tools.py`
   - **ODA File Converter** — required to convert `.dxf ↔ .dwg` (free from Open Design Alliance). Auto-detected on Windows, macOS, and Linux, or override with the `ODA_FILE_CONVERTER` environment variable. Without ODA, scripts still write and validate `.dxf` R2018 cleanly.
+- If the skill isn't in `~/.claude/skills`, set `EASE_SKILL_DIR` to its `scripts` folder.
 
 ---
 
@@ -67,19 +72,33 @@ Write a short, reproducible `build_ease_model.py` script using `scripts/ease_cad
 #### Starter Template (`build_ease_model.py`)
 
 ```python
+import importlib.util
 import os
 from pathlib import Path
 import sys
 
-# Works if installed via `pip install -e .` OR directly from a skill checkout
-for candidate in [
-    os.environ.get("EASE_SKILL_DIR", ""),
-    str(Path.home() / ".claude/skills/ease-room-model/scripts"),
-    str(Path(__file__).resolve().parent / "scripts"),
-]:
-    if candidate and (Path(candidate) / "ease_cad.py").is_file():
-        sys.path.insert(0, candidate)
-        break
+if importlib.util.find_spec("ease_cad") is None:
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if os.environ.get("EASE_SKILL_DIR"):
+        candidates.append(Path(os.environ["EASE_SKILL_DIR"]))
+    for ancestor in [here, *here.parents]:
+        candidates.append(ancestor / ".claude/skills/ease-room-model/scripts")
+    candidates.extend([
+        Path.home() / ".claude/skills/ease-room-model/scripts",
+        here / "scripts",
+    ])
+    for path in candidates:
+        if (path / "ease_cad.py").is_file():
+            sys.path.insert(0, str(path))
+            break
+    else:
+        tried = "\n  - ".join(str(p) for p in candidates)
+        sys.exit(
+            "Could not find ease_cad.py. Tried:\n"
+            f"  - {tried}\n"
+            "Install the package (`pip install -e .`) or set EASE_SKILL_DIR to the skill's scripts folder."
+        )
 
 from ease_cad import RoomModel
 
@@ -144,7 +163,7 @@ python scripts/xld.py write speakers.csv "EASE_Model/Venue_Speakers.xld"
 # Read any .xld (EASE, Focus, ArrayCalc) and check containment + audience hit against the room model
 python scripts/xld.py read "Venue_Speakers.xld" --model "EASE_Model/Venue_R1.dxf" --csv schedule.csv
 
-# Generate a 5-box aiming calibration .xld to verify Ver/Hor/Rot = 0 once in EASE 5
+# Generate a 6-box aiming calibration .xld (Hor, Ver, Rot) to verify Ver/Hor/Rot = 0 once in EASE 5
 python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 ```
 
@@ -168,6 +187,6 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 
 - **`.eprj` files are encrypted.** You cannot parse an EASE 5 `.eprj` directly; ask the designer to export `.xld` (loudspeakers) and `.dxf`/`.dwg` (room geometry).
 - **GLL model names must match exactly.** In `.xld` files, `HDL30-A` ≠ `HDL 30-A` — EASE will fail to assign the loudspeaker if spacing or punctuation differs.
-- **`.xld` aiming convention calibration.** AFMG's `.xld` spec does not hard-define which direction `Ver/Hor/Rot = 0` points. `xld.py` assumes `Hor = 0` aims at the house (`-Y`), `+90` aims at `+X`, and positive `Ver` tilts up. Run `xld.py calibrate` once in EASE 5 to confirm, and adjust the top-of-file constants in `scripts/xld.py` if needed.
+- **`.xld` aiming convention calibration.** AFMG's `.xld` spec does not hard-define which direction `Ver/Hor/Rot = 0` points. `xld.py` assumes `Hor = 0` aims at the house (`-Y`), `+90` aims at `+X`, and positive `Ver` tilts up. Run `xld.py calibrate` once in EASE 5 to confirm all 6 test boxes — `CAL_R90_ROLL` (`Rot = 90`) should roll the box onto its side; if it rolls the opposite way from house-right-down, add a roll-sign constant alongside the Hor/Ver constants at the top of `scripts/xld.py`.
 - **Volume check is approximate when interior prisms rest on surfaces.** A stage prism resting on a continuous floor reads slightly high (typically a few hundred ft³); `check_model.py` flags this honestly and marks volume unreliable whenever any face is flipped.
 - **Final verification is always in EASE 5.** Automated checks catch geometry, normal, unit, and closure defects, but the acoustic designer's import into EASE 5 remains the final sign-off.

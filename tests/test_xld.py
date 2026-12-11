@@ -130,14 +130,87 @@ def test_validation_rejects_bad_rows():
         validate_speakers([Speaker("SPK1", "Box-8", 0, 0, 3, gains_db=[1.0] * 21)])
 
 
-def test_calibrate_writes_five_boxes(tmp_path: Path):
+def test_calibrate_writes_six_boxes(tmp_path: Path):
     out = write_calibration_xld(tmp_path / "cal.xld", "TestBox-12")
     text = out.read_text(encoding="ascii")
     assert '"FileType","Loudspeakers"' in text
     assert '"Format",4.1' in text
     boxes = read_xld(out)
-    assert len(boxes) == 5
+    assert len(boxes) == 6
+    assert len({b.label for b in boxes}) == 6
     assert all(b.speaker == "TestBox-12" for b in boxes)
+    rot_boxes = [b for b in boxes if abs(b.rot_deg) > 1e-6]
+    assert len(rot_boxes) == 1
+    assert rot_boxes[0].label == "CAL_R90_ROLL"
+    assert abs(rot_boxes[0].rot_deg - 90.0) < 1e-3
+
+
+def test_schedule_csv_roundtrip_and_cli(tmp_path: Path):
+    """read --csv -> write -> read must round-trip positions, angles, delays, and per-band EQ."""
+    import subprocess
+
+    eq_gains = [-float(i % 5) for i in range(21)]
+    orig = [
+        Speaker(
+            label="MAIN_L",
+            speaker="LineArray-10",
+            x_m=-4.5,
+            y_m=-1.2,
+            z_m=6.2,
+            ver_deg=-12.5,
+            hor_deg=5.25,
+            rot_deg=0.0,
+            delay_ms=1.25,
+            gains_db=eq_gains,
+        ),
+        Speaker(
+            label="FILL_R",
+            speaker="PointSource-8",
+            x_m=6.1,
+            y_m=-8.0,
+            z_m=3.5,
+            ver_deg=-18.0,
+            hor_deg=-22.5,
+            rot_deg=90.0,
+            delay_ms=14.75,
+            gains_db=[-3.0] * 21,
+        ),
+    ]
+    v1_xld = tmp_path / "venue_v1.xld"
+    sched_csv = tmp_path / "schedule.csv"
+    v2_xld = tmp_path / "venue_v2.xld"
+    write_xld(orig, v1_xld)
+
+    script = ROOT / "scripts" / "xld.py"
+    r1 = subprocess.run(
+        [sys.executable, str(script), "read", str(v1_xld), "--csv", str(sched_csv)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+
+    r2 = subprocess.run(
+        [sys.executable, str(script), "write", str(sched_csv), str(v2_xld)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+
+    roundtripped = read_xld(v2_xld)
+    assert len(roundtripped) == len(orig)
+    for a, b in zip(orig, roundtripped):
+        assert b.label == a.label
+        assert b.speaker == a.speaker
+        assert abs(b.x_ft - a.x_ft) <= 0.01
+        assert abs(b.y_ft - a.y_ft) <= 0.01
+        assert abs(b.z_ft - a.z_ft) <= 0.01
+        assert abs(b.ver_deg - a.ver_deg) <= 0.05
+        assert abs(b.hor_deg - a.hor_deg) <= 0.05
+        assert abs(b.rot_deg - a.rot_deg) <= 0.05
+        assert abs(b.delay_ms - a.delay_ms) <= 0.005
+        assert b.gains_db == a.gains_db
 
 
 def test_official_afmg_xld_v41_fixture_and_units(tmp_path: Path):

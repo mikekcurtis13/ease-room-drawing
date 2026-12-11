@@ -62,7 +62,7 @@ python scripts/check_model.py examples/output/example_gabled_room.dxf
 | [`scripts/inspect_cad.py`](scripts/inspect_cad.py) | Surveys client DWGs/DXFs, plots 2D coordinate grids in feet, dumps wall coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
 | [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders pages with a calibrated feet ruler, extracts vector lines in feet, and calibrates scale. |
 | [`scripts/skp_to_dxf.py`](scripts/skp_to_dxf.py) | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF for `merge_coplanar.py`. |
-| [`scripts/xld.py`](scripts/xld.py) | Writes `.xld` from CSV (feet), reads `.xld` into a speaker schedule with room containment & audience-hit checks, and writes a 5-box aiming calibration `.xld`. |
+| [`scripts/xld.py`](scripts/xld.py) | Writes `.xld` from CSV (feet), reads `.xld` into a speaker schedule with room containment & audience-hit checks, and writes a 6-box aiming calibration `.xld` (Hor, Ver, Rot). |
 
 See [`SKILL.md`](SKILL.md) for the complete 8-step modeling workflow and [`references/sources.md`](references/sources.md) for source-specific ingestion guides (DWG, PDF, scans, photos, SketchUp, civil/stadiums, USGS lidar + Esri aerial, and EASE Focus `.fc3`).
 

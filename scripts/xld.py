@@ -21,8 +21,8 @@ Subcommands:
         structural occlusion).
 
     calibrate <out.xld> --speaker "<GLL display name>"
-        Write 5 labelled test loudspeakers to verify the Ver/Hor/Rot = 0
-        aiming convention in EASE 5 (FILE > PROJECT > ADD).
+        Write 6 labelled test loudspeakers (Hor, Ver, and Rot) to verify the
+        Ver/Hor/Rot = 0 aiming convention in EASE 5 (FILE > PROJECT > ADD).
 """
 
 from __future__ import annotations
@@ -315,21 +315,59 @@ def read_xld(path: Union[str, Path]) -> List[Speaker]:
     return speakers
 
 
+# Column aliases accepted from `xld.py read --csv` schedule exports
+_CSV_COLUMN_ALIASES = {
+    "x_ft": "x",
+    "y_ft": "y",
+    "z_ft": "z",
+    "ver_deg": "ver",
+    "hor_deg": "hor",
+    "rot_deg": "rot",
+    "delay_ms": "delay",
+    "gain_1k_db": "gain",
+}
+
+
 def read_speakers_csv(csv_path: Union[str, Path]) -> List[Speaker]:
-    """Read a speaker CSV in feet and convert to Speaker objects (metres)."""
+    """Read a speaker CSV in feet and convert to Speaker objects (metres).
+
+    Accepts both the compact input columns (`x, y, z, ver, hor, rot, delay,
+    alignment, gain, gains`) and the schedule CSV columns written by
+    `xld.py read --csv` (`x_ft, y_ft, z_ft, ver_deg, hor_deg, rot_deg,
+    delay_ms, gain_1k_db, gains`). Report-only columns (`floor_aim_xy_ft`,
+    `inside_room`, `audience_hit`) are ignored.
+
+    Gains handling: the schedule CSV includes a semicolon-separated 21-band
+    `gains` column so per-band EQ in `dB 1m` round-trips losslessly. If
+    `gains` is populated it takes precedence over `gain`/`gain_1k_db`; clear
+    `gains` to apply a flat `gain` or `gain_1k_db` value across all 21 bands.
+    """
     speakers: List[Speaker] = []
     with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         if not reader.fieldnames:
             raise ValueError("CSV file has no header row.")
-        fields = {f.strip().lower(): f for f in reader.fieldnames}
+        normalized_headers = {
+            _CSV_COLUMN_ALIASES.get(f.strip().lower(), f.strip().lower())
+            for f in reader.fieldnames
+            if f
+        }
         required = ("label", "speaker", "x", "y", "z")
-        missing = [r for r in required if r not in fields]
+        missing = [r for r in required if r not in normalized_headers]
         if missing:
             raise ValueError(f"CSV missing required column(s): {', '.join(missing)}")
 
         for row_num, raw_row in enumerate(reader, start=2):
-            row = {k.strip().lower(): (v.strip() if v is not None else "") for k, v in raw_row.items() if k}
+            row: Dict[str, str] = {}
+            for k, v in raw_row.items():
+                if not k:
+                    continue
+                key = k.strip().lower()
+                val = v.strip() if v is not None else ""
+                canonical = _CSV_COLUMN_ALIASES.get(key, key)
+                # Prefer an explicit canonical column over an alias if both exist
+                if canonical == key or canonical not in row or not row[canonical]:
+                    row[canonical] = val
             if not any(row.values()):
                 continue
             try:
@@ -538,14 +576,15 @@ def analyze_speakers(
             {
                 "label": sp.label,
                 "speaker": sp.speaker,
-                "x_ft": f"{sp.x_ft:.2f}",
-                "y_ft": f"{sp.y_ft:.2f}",
-                "z_ft": f"{sp.z_ft:.2f}",
-                "ver_deg": f"{sp.ver_deg:.1f}",
-                "hor_deg": f"{sp.hor_deg:.1f}",
-                "rot_deg": f"{sp.rot_deg:.1f}",
-                "delay_ms": f"{sp.delay_ms:.2f}",
-                "gain_1k_db": f"{sp.gains_db[10]:.1f}",
+                "x_ft": f"{sp.x_ft:.3f}",
+                "y_ft": f"{sp.y_ft:.3f}",
+                "z_ft": f"{sp.z_ft:.3f}",
+                "ver_deg": f"{sp.ver_deg:.2f}",
+                "hor_deg": f"{sp.hor_deg:.2f}",
+                "rot_deg": f"{sp.rot_deg:.2f}",
+                "delay_ms": f"{sp.delay_ms:.3f}",
+                "gain_1k_db": f"{sp.gains_db[10]:.2f}",
+                "gains": ";".join(f"{g:.2f}" for g in sp.gains_db),
                 "floor_aim_xy_ft": floor_hit,
                 "inside_room": inside_str,
                 "audience_hit": aud_hit,
@@ -555,7 +594,7 @@ def analyze_speakers(
 
 
 def write_calibration_xld(out_path: Union[str, Path], speaker_model: str) -> Path:
-    """Write 5 labelled test speakers to verify EASE 5 Ver/Hor/Rot = 0 conventions."""
+    """Write 6 labelled test speakers (Hor, Ver, Rot) to verify EASE 5 aiming conventions."""
     z_m = 10.0 * FT_TO_M
     boxes = [
         Speaker("CAL_H0_HOUSE_NEG_Y", speaker_model, 0.0, 0.0, z_m, ver_deg=0.0, hor_deg=0.0),
@@ -563,6 +602,7 @@ def write_calibration_xld(out_path: Union[str, Path], speaker_model: str) -> Pat
         Speaker("CAL_HM90_LEFT_NEG_X", speaker_model, -2.0, 0.0, z_m, ver_deg=0.0, hor_deg=-90.0),
         Speaker("CAL_VP30_TILT_UP", speaker_model, 0.0, 2.0, z_m, ver_deg=30.0, hor_deg=0.0),
         Speaker("CAL_VM30_TILT_DOWN", speaker_model, 0.0, -2.0, z_m, ver_deg=-30.0, hor_deg=0.0),
+        Speaker("CAL_R90_ROLL", speaker_model, 0.0, 4.0, z_m, ver_deg=0.0, hor_deg=0.0, rot_deg=90.0),
     ]
     return write_xld(boxes, out_path)
 
@@ -580,7 +620,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_read.add_argument("--model", help="Optional room DXF/DWG to check containment & audience hit")
     p_read.add_argument("--csv", help="Optional output schedule CSV path")
 
-    p_cal = sub.add_parser("calibrate", help="Write a 5-box aiming calibration .xld")
+    p_cal = sub.add_parser("calibrate", help="Write a 6-box aiming calibration .xld (Hor, Ver, Rot)")
     p_cal.add_argument("output", help="Output calibration .xld path")
     p_cal.add_argument("--speaker", required=True, help="Exact GLL display name installed in EASE 5")
 
@@ -599,17 +639,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not rows:
             print("No loudspeakers found in file.")
             return 0
-        cols = list(rows[0].keys())
-        widths = {c: max(len(c), *(len(r[c]) for r in rows)) for c in cols}
-        print(" | ".join(c.ljust(widths[c]) for c in cols))
-        print("-+-".join("-" * widths[c] for c in cols))
+        # Keep console table concise by omitting the 21-band `gains` column (still written to --csv)
+        display_cols = [c for c in rows[0].keys() if c != "gains"]
+        widths = {c: max(len(c), *(len(r[c]) for r in rows)) for c in display_cols}
+        print(" | ".join(c.ljust(widths[c]) for c in display_cols))
+        print("-+-".join("-" * widths[c] for c in display_cols))
         for r in rows:
-            print(" | ".join(r[c].ljust(widths[c]) for c in cols))
+            print(" | ".join(r[c].ljust(widths[c]) for c in display_cols))
         if args.csv:
             out_csv = Path(args.csv)
             out_csv.parent.mkdir(parents=True, exist_ok=True)
+            csv_cols = list(rows[0].keys())
             with out_csv.open("w", encoding="utf-8", newline="") as fh:
-                w = csv.DictWriter(fh, fieldnames=cols)
+                w = csv.DictWriter(fh, fieldnames=csv_cols)
                 w.writeheader()
                 w.writerows(rows)
             print(f"\nSaved schedule CSV -> {out_csv}")
@@ -617,8 +659,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "calibrate":
         out = write_calibration_xld(args.output, args.speaker)
-        print(f"Wrote 5 calibration loudspeakers -> {out}")
-        print("Import via EASE 5: FILE > PROJECT > ADD and confirm each box aims as labelled.")
+        print(f"Wrote 6 calibration loudspeakers -> {out}")
+        print("Import via EASE 5: FILE > PROJECT > ADD and confirm each box aims/rolls as labelled.")
         return 0
 
     return 1
