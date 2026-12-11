@@ -2,6 +2,20 @@
 
 An open-source **Agent Skill** and Python toolkit for turning architectural drawings, PDFs, scans, site photos, SketchUp models, civil drawings, USGS lidar, or EASE Focus projects into clean 3D room models (`.dwg` / `.dxf`) for **AFMG EASE 5** — plus reading, writing, and validating **`.xld`** loudspeaker files in the same coordinate frame.
 
+## Quick Install (Paste into Your AI Agent)
+
+Copy and paste this into **Claude Code, Antigravity, Cursor, or Codex**:
+
+> Install the EASE 5 room modeling skill from https://github.com/mikekcurtis13/ease-room-drawing and install its Python requirements.
+
+Or install via the cross-agent CLI:
+
+```bash
+npx skills add mikekcurtis13/ease-room-drawing
+```
+
+> **Want `.dwg` files in addition to `.dxf`?** Download and install the free **[ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)** (Windows, macOS, Linux). Once installed, the toolkit auto-detects it and outputs R2018 `.dwg` automatically. Without ODA, everything still runs and exports clean R2018 `.dxf` files.
+
 ## Why?
 
 Raw CAD and SketchUp exports import into EASE 5 as hundreds or thousands of `3DFACE` triangles with flipped normals, open edges, wrong units, and cluttered non-acoustic detail. This skill builds **clean, acoustically relevant room models**:
