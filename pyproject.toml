@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ease-room-model"
+version = "0.1.0"
+description = "Open-source agent skill and Python toolkit for building clean AFMG EASE 5 3D room models (DWG/DXF) and XLD loudspeaker files from architectural drawings, PDFs, SketchUp, and lidar."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+    "ezdxf>=1.3.0",
+    "shapely>=2.0.0",
+    "numpy>=1.24.0",
+    "matplotlib>=3.7.0",
+]
+
+[project.optional-dependencies]
+pdf = [
+    "pymupdf>=1.23.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
