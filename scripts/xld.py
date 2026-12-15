@@ -214,8 +214,9 @@ def write_xld(speakers: Sequence[Speaker], out_path: Union[str, Path]) -> Path:
                 f'"Speaker","{sp.speaker}"',
                 f'"Delay/Align",{d_ms},{d_us}',
                 f'"dB 1m",{gains_csv}',
-                f'"Phase",{int(sp.phase)}',
+                # EASE 5 rejects the file unless Watts comes before Phase.
                 f'"Watts",{sp.watts:.2f}',
+                f'"Phase",{int(sp.phase)}',
                 "",
             ]
         )

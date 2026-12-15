@@ -228,8 +228,8 @@ def test_official_afmg_xld_v41_fixture_and_units(tmp_path: Path):
         '"Speaker","AL-4"\n'
         '"Delay/Align",12,500\n'
         f'"dB 1m",{gains}\n'
-        '"Phase",0\n'
-        '"Watts",0\n',
+        '"Watts",0\n'
+        '"Phase",0\n',
         encoding="utf-8",
     )
     boxes = read_xld(xld_file)
@@ -242,6 +242,21 @@ def test_official_afmg_xld_v41_fixture_and_units(tmp_path: Path):
     assert abs(sp.z_ft - 15.0) < 1e-4
     assert abs(sp.delay_ms - 12.5) < 1e-4
     assert sp.gains_db == [-6.0] * 21
+
+
+def test_write_xld_field_order_matches_ease(tmp_path: Path):
+    """EASE 5 rejects a speaker whose fields are out of order (Watts must precede Phase)."""
+    expected = [
+        "Label", "Position", "Ver/Hor/Rot", "Speaker",
+        "Delay/Align", "dB 1m", "Watts", "Phase",
+    ]
+    boxes = [
+        Speaker("Main L", "TEST-1", -3.0, 0.6, 5.5, ver_deg=-12.0),
+        Speaker("Main R", "TEST-1", 3.0, 0.6, 5.5, ver_deg=-12.0),
+    ]
+    out = write_xld(boxes, tmp_path / "order.xld")
+    keys = [ln.split('"')[1] for ln in out.read_text(encoding="ascii").splitlines() if ln.startswith('"')]
+    assert keys == ["FileType", "Format", "LengthUnit"] + expected * len(boxes)
 
 
 def test_structural_occlusion_blocks_audience_hit(tmp_path: Path):
