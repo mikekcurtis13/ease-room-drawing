@@ -1140,17 +1140,32 @@ class RoomModel:
                 c1 = cell_of(hi)
 
                 mids: List[Tuple[float, Point3D]] = []
-                for ix in range(c0[0], c1[0] + 1):
-                    for iy in range(c0[1], c1[1] + 1):
-                        for iz in range(c0[2], c1[2] + 1):
-                            for v in grid.get((ix, iy, iz), ()):
-                                ap = v - a
-                                t = float(ap @ ab_dir)
-                                if t <= tol or t >= seg_len - tol:
-                                    continue
-                                proj = a + t * ab_dir
-                                if float(np.linalg.norm(v - proj)) <= tol:
-                                    mids.append((t, (float(proj[0]), float(proj[1]), float(proj[2]))))
+                n_cells = (c1[0] - c0[0] + 1) * (c1[1] - c0[1] + 1) * (c1[2] - c0[2] + 1)
+                if n_cells > len(grid):
+                    # Long edges sloped in 2-3 axes (hip lines, raked soffits) span billions
+                    # of cells; scanning the occupied cells is far cheaper there.
+                    candidates = (
+                        v
+                        for key, vs in grid.items()
+                        if c0[0] <= key[0] <= c1[0] and c0[1] <= key[1] <= c1[1] and c0[2] <= key[2] <= c1[2]
+                        for v in vs
+                    )
+                else:
+                    candidates = (
+                        v
+                        for ix in range(c0[0], c1[0] + 1)
+                        for iy in range(c0[1], c1[1] + 1)
+                        for iz in range(c0[2], c1[2] + 1)
+                        for v in grid.get((ix, iy, iz), ())
+                    )
+                for v in candidates:
+                    ap = v - a
+                    t = float(ap @ ab_dir)
+                    if t <= tol or t >= seg_len - tol:
+                        continue
+                    proj = a + t * ab_dir
+                    if float(np.linalg.norm(v - proj)) <= tol:
+                        mids.append((t, (float(proj[0]), float(proj[1]), float(proj[2]))))
                 if mids:
                     mids.sort(key=lambda item: item[0])
                     for _, pt in mids:
