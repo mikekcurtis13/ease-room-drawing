@@ -34,12 +34,14 @@ Every project arrives with different source material. Use the matching workflow 
    ```bash
    python scripts/pdf_tools.py calibrate --pdf-pts 288.0 --known-ft 32.0
    ```
-3. Render key sheets with a calibrated feet ruler overlay:
+3. Render key sheets with a calibrated feet ruler overlay (bottom-left of displayed sheet = `(0, 0)` ft), then zoom into the target room or section with `--crop x0,y0,x1,y1` at full DPI so small dimension strings stay sharp:
    ```bash
    python scripts/pdf_tools.py render "Arch_Set.pdf" 5 plan_ruler.png --scale-in-per-ft 0.125 --grid-ft 10
+   python scripts/pdf_tools.py render "Arch_Set.pdf" 5 room_crop.png --scale-in-per-ft 0.125 --crop 35,15,135,95 --dpi 250 --grid-ft 5
    ```
-4. For crisp vector plans, extract exact line segments in feet:
+4. Extract elevation/ceiling text callouts and exact vector line segments in the same displayed-sheet feet frame (rotated sheets are handled automatically):
    ```bash
+   python scripts/pdf_tools.py text "Arch_Set.pdf" 8 --scale-in-per-ft 0.125 --pattern "CLG|AFF|EL\\.|TOS|STAGE|BALC"
    python scripts/pdf_tools.py vectors "Arch_Set.pdf" 5 --scale-in-per-ft 0.125 --min-len-ft 4.0 > wall_lines.csv
    ```
 

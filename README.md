@@ -71,10 +71,10 @@ python scripts/check_model.py examples/output/example_gabled_room.dxf
 | Script | Purpose |
 |---|---|
 | [`scripts/ease_cad.py`](scripts/ease_cad.py) | Model builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), T-junction welding, DXF + ODA DWG export. |
-| [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, open edges, flipped faces, enclosed volume) + 4-view preview PNG. Exits non-zero on errors. |
+| [`scripts/check_model.py`](scripts/check_model.py) | QA validator (units, origin, face counts, `3DFACE`s, planarity, overlaps, open edges, flipped faces, enclosed volume) with localized 3D defect coordinates, `--diff` revision comparison, and 4-view preview PNG with defect overlays. Exits non-zero on errors. |
 | [`scripts/merge_coplanar.py`](scripts/merge_coplanar.py) | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | [`scripts/inspect_cad.py`](scripts/inspect_cad.py) | Surveys client DWGs/DXFs, plots 2D coordinate grids in feet, dumps wall coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
-| [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders pages with a calibrated feet ruler, extracts vector lines in feet, and calibrates scale. |
+| [`scripts/pdf_tools.py`](scripts/pdf_tools.py) | Indexes PDF sets with thumbnails, renders full sheets or high-DPI `--crop` windows (capped at 6000 px on the long edge) with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |
 | [`scripts/skp_to_dxf.py`](scripts/skp_to_dxf.py) | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF for `merge_coplanar.py`. |
 | [`scripts/xld.py`](scripts/xld.py) | Writes `.xld` from CSV (feet), reads `.xld` into a speaker schedule with room containment & audience-hit checks, and writes a 6-box aiming calibration `.xld` (Hor, Ver, Rot). |
 

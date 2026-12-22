@@ -139,9 +139,12 @@ Run `scripts/check_model.py` on the exported DXF/DWG:
 
 ```bash
 python scripts/check_model.py "EASE_Model/Venue_R1.dxf" --preview "EASE_Model/Venue_R1_preview.png"
+
+# On revisions (_R2, _R3, ...), diff against the previous revision to catch collateral changes
+python scripts/check_model.py "EASE_Model/Venue_R2.dxf" --diff "EASE_Model/Venue_R1.dxf"
 ```
 
-- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, open edges, flipped normals) until it exits `0`.
+- Fix every `[ERROR]` (units, `3DFACE`s, non-planar faces, overlaps, open edges, flipped normals) until it exits `0`. Each failing check prints localized `(x, y, z)` coordinates in feet (full list with `--json`) and overlays open/flipped edges directly onto the preview PNG.
 - Use `--outdoor` for open-air venues (stadiums, amphitheaters).
 - Open and visually inspect the 4-view preview PNG (Plan, Front Elevation, Side Section, 3D Isometric) to verify proportions, stage placement, roof pitch, and audience coverage.
 
@@ -174,10 +177,10 @@ python scripts/xld.py calibrate cal.xld --speaker "<Exact GLL Display Name>"
 | Script | Purpose |
 |---|---|
 | `scripts/ease_cad.py` | Room builder (`RoomModel`: `face`, `face_with_insets`, `wall`, `walls_around`, `floor`, `ceiling`, `prism`, `audience`), automatic T-junction welding, DXF R2018 + ODA DWG export. |
-| `scripts/check_model.py` | QA checker + 4-view preview PNG with fixed distinct layer colours. Exits non-zero on errors. |
+| `scripts/check_model.py` | QA checker with localized 3D defect coordinates, `--diff` revision comparison, and 4-view preview PNG with layer colours + defect overlays. Exits non-zero on errors. |
 | `scripts/merge_coplanar.py` | Collapses triangle soup (`3DFACE`, `MESH`, SketchUp/Revit exports) into one polyface per flat surface with unit conversion, re-origin, Z-rotation, and layer mapping. |
 | `scripts/inspect_cad.py` | Surveys client DWGs/DXFs, renders coordinate-grid plots, dumps wall line coordinates, extracts dimensions/levels, and explodes Revit view blocks. |
-| `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders pages with a calibrated feet ruler, extracts vector lines in feet, and calibrates scale. |
+| `scripts/pdf_tools.py` | Indexes PDF drawing sets with thumbnails, renders full sheets or full-DPI `--crop` regions with calibrated feet rulers, extracts vector lines and coordinate-tagged `text` callouts in feet, and calibrates scale. |
 | `scripts/skp_to_dxf.py` | Converts SketchUp `.skp` (via SketchUp C API) or exported `.obj` meshes into raw DXF ready for `merge_coplanar.py`. |
 | `scripts/xld.py` | Writes, reads, validates, and calibrates AFMG `.xld` loudspeaker files and checks room containment + audience-face hits. |
 
