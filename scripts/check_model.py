@@ -1,18 +1,19 @@
-"""QA validator and 4-view preview renderer for AFMG EASE 5 room models.
+"""QA validator, revision diff, and 4-view preview renderer for AFMG EASE 5 room models.
 
 Checks:
   - Units ($INSUNITS == 1, inches)
   - Origin and bounding box in feet
   - Face count and per-layer breakdown
   - 3DFACE count (must be 0) and warnings for unmerged MESH/INSERT/3DSOLID
-  - Non-planar faces (> 0.05 in)
+  - Non-planar faces (> 0.05 in) with worst-vertex 3D coordinates
   - Coplanar overlapping structural faces (e.g. GLASS over WALLS without inset)
   - Open edges (watertight check for indoor rooms; skipped with --outdoor)
   - Non-manifold edges shared by >2 faces
   - Flipped faces (inward normal consistency and signed volume direction)
   - Enclosed volume (flagged unreliable if faces are flipped/open, approximate if
     interior objects rest on room surfaces)
-  - Generates a 4-view preview PNG with fixed, distinct layer colours
+  - Optional revision diff (--diff <baseline.dxf|dwg>) against a previous model
+  - Generates a 4-view preview PNG with fixed layer colours + defect overlays
 
 Exits non-zero when any error-level check fails.
 """
@@ -27,7 +28,7 @@ import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import ezdxf
 import matplotlib
@@ -97,10 +98,22 @@ class ExtractedFace:
     boundary_edges: List[Tuple[int, int]]       # directed outer/hole boundary half-edges
     normal: np.ndarray
     max_planarity_err_in: float
+    worst_planarity_pt_in: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    face_index: int = 0                         # 0-based index among all extracted polyfaces
 
     @property
     def is_audience(self) -> bool:
         return self.layer.upper().startswith("AUDIENCE")
+
+
+def _empty_defects() -> Dict[str, List[Dict[str, Any]]]:
+    return {
+        "non_planar": [],
+        "overlaps": [],
+        "open_edges": [],
+        "flipped_edges": [],
+        "non_manifold_edges": [],
+    }
 
 
 @dataclass
@@ -126,6 +139,8 @@ class QAReport:
     outdoor: bool
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    volume_status: str = "unreliable"  # "exact" | "approximate" | "unreliable" | "na"
+    defects: Dict[str, List[Dict[str, Any]]] = field(default_factory=_empty_defects)
 
     @property
     def passed(self) -> bool:
@@ -214,7 +229,10 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
             boundary_edges.append((a, b))
 
     centroid = arr.mean(axis=0)
-    max_dev = float(np.max(np.abs((arr - centroid) @ normal)))
+    devs = np.abs((arr - centroid) @ normal)
+    worst_idx = int(np.argmax(devs))
+    max_dev = float(devs[worst_idx])
+    worst_pt = (float(arr[worst_idx, 0]), float(arr[worst_idx, 1]), float(arr[worst_idx, 2]))
 
     return ExtractedFace(
         layer=layer,
@@ -223,6 +241,7 @@ def _extract_polyface(entity) -> Optional[ExtractedFace]:
         boundary_edges=boundary_edges,
         normal=normal,
         max_planarity_err_in=max_dev,
+        worst_planarity_pt_in=worst_pt,
     )
 
 
@@ -317,9 +336,9 @@ def _detect_coplanar_overlaps(
     caches: Sequence[Optional[_FaceCache]],
     plane_tol_in: float = 0.1,
     area_tol_in2: float = 0.05,
-) -> List[Tuple[int, int, float]]:
-    """Return list of (face_i, face_j, overlap_area_in2) for coplanar overlapping structural faces."""
-    overlaps: List[Tuple[int, int, float]] = []
+) -> List[Tuple[int, int, float, List[float]]]:
+    """Return list of (face_i, face_j, overlap_area_in2, point_ft) for coplanar overlapping structural faces."""
+    overlaps: List[Tuple[int, int, float, List[float]]] = []
     n = len(structural)
     for i in range(n):
         fi = structural[i]
@@ -351,8 +370,15 @@ def _detect_coplanar_overlaps(
             poly_j_in_i = unary_union(tris_j)
             inter = ci.poly.intersection(poly_j_in_i)
             if inter.area > area_tol_in2:
-                overlaps.append((i, j, float(inter.area)))
+                # representative_point() stays strictly inside concave/disconnected overlaps
+                rp = inter.representative_point()
+                pt_in = ci.origin + float(rp.x) * ci.u + float(rp.y) * ci.v
+                overlaps.append((i, j, float(inter.area), _pt_in_to_ft(pt_in)))
     return overlaps
+
+
+def _pt_in_to_ft(pt: Sequence[float]) -> List[float]:
+    return [float(pt[0] / 12.0), float(pt[1] / 12.0), float(pt[2] / 12.0)]
 
 
 def check_model(
@@ -386,6 +412,7 @@ def check_model(
             elif dxftype == "POLYLINE" and ent.is_poly_face_mesh:
                 ef = _extract_polyface(ent)
                 if ef is not None:
+                    ef.face_index = len(faces)
                     faces.append(ef)
             elif dxftype in ("MESH", "INSERT", "3DSOLID", "SURFACE", "BODY"):
                 unmerged_other[dxftype] += 1
@@ -431,7 +458,19 @@ def check_model(
         else:
             bbox_ft = {"x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0)}
 
-        non_planar = sum(1 for f in faces if f.max_planarity_err_in > 0.05)
+        defects = _empty_defects()
+
+        for f in faces:
+            if f.max_planarity_err_in > 0.05:
+                defects["non_planar"].append(
+                    {
+                        "face_index": int(f.face_index),
+                        "layer": f.layer,
+                        "max_err_in": float(f.max_planarity_err_in),
+                        "worst_vertex_ft": _pt_in_to_ft(f.worst_planarity_pt_in),
+                    }
+                )
+        non_planar = len(defects["non_planar"])
         if non_planar > 0:
             errors.append(f"{non_planar} face(s) exceed 0.05 in planarity tolerance.")
 
@@ -440,14 +479,19 @@ def check_model(
 
         # Coplanar overlap detection between structural faces
         overlaps = _detect_coplanar_overlaps(structural, face_caches)
-        if overlaps:
-            sample = ", ".join(
-                f"{structural[i].layer}/{structural[j].layer} ({area / 144.0:.1f} ft^2)"
-                for i, j, area in overlaps[:4]
+        for i, j, area_in2, pt_ft in overlaps:
+            defects["overlaps"].append(
+                {
+                    "face_indices": [int(structural[i].face_index), int(structural[j].face_index)],
+                    "layers": [structural[i].layer, structural[j].layer],
+                    "area_ft2": float(area_in2 / 144.0),
+                    "point_ft": pt_ft,
+                }
             )
+        if overlaps:
             errors.append(
                 f"{len(overlaps)} coplanar overlapping structural face pair(s) found "
-                f"(use face_with_insets or prism skip_sides): {sample}."
+                "(use face_with_insets or prism skip_sides)."
             )
 
         # Edge connectivity & normal consistency via tolerance-based vertex clustering
@@ -487,12 +531,42 @@ def check_model(
                     resting_contact_edges += 1
                 else:
                     open_edges += 1
+                    if not outdoor:
+                        defects["open_edges"].append(
+                            {
+                                "face_index": int(structural[f_idx].face_index),
+                                "layer": structural[f_idx].layer,
+                                "p0_ft": _pt_in_to_ft(p0),
+                                "p1_ft": _pt_in_to_ft(p1),
+                                "length_ft": float(np.linalg.norm(p1 - p0) / 12.0),
+                            }
+                        )
             elif len(uses) == 2:
-                (_, va0, vb0, _, _), (_, va1, vb1, _, _) = uses
+                (f0, va0, vb0, p0, p1), (f1, va1, vb1, _, _) = uses
                 if va0 == va1 and vb0 == vb1:
                     flipped_edges += 1
+                    defects["flipped_edges"].append(
+                        {
+                            "face_indices": [int(structural[f0].face_index), int(structural[f1].face_index)],
+                            "layers": [structural[f0].layer, structural[f1].layer],
+                            "p0_ft": _pt_in_to_ft(p0),
+                            "p1_ft": _pt_in_to_ft(p1),
+                            "length_ft": float(np.linalg.norm(p1 - p0) / 12.0),
+                        }
+                    )
             else:
                 non_manifold_edges += 1
+                p0, p1 = uses[0][3], uses[0][4]
+                defects["non_manifold_edges"].append(
+                    {
+                        "face_indices": [int(structural[u[0]].face_index) for u in uses],
+                        "layers": [structural[u[0]].layer for u in uses],
+                        "face_count": len(uses),
+                        "p0_ft": _pt_in_to_ft(p0),
+                        "p1_ft": _pt_in_to_ft(p1),
+                        "length_ft": float(np.linalg.norm(p1 - p0) / 12.0),
+                    }
+                )
 
         if open_edges > 0 and not outdoor:
             errors.append(
@@ -528,22 +602,35 @@ def check_model(
 
         if outdoor:
             vol_out: Optional[float] = None
+            vol_status = "na"
             vol_note = "N/A (outdoor open venue)"
+        elif not structural:
+            vol_out = None
+            vol_status = "unreliable"
+            vol_note = "UNRELIABLE — no structural faces"
         elif flipped_edges > 0 or inverted_shell:
             vol_out = abs(enclosed_vol_ft3)
+            vol_status = "unreliable"
             vol_note = "UNRELIABLE — fix flipped/inverted face normals first"
         elif open_edges > 0 or non_manifold_edges > 0:
             vol_out = abs(enclosed_vol_ft3)
+            vol_status = "unreliable"
             vol_note = "UNRELIABLE — model has open or non-manifold edges"
+        elif overlaps:
+            vol_out = abs(enclosed_vol_ft3)
+            vol_status = "unreliable"
+            vol_note = "UNRELIABLE — model has overlapping coplanar faces"
         elif resting_contact_edges > 0:
             vol_out = enclosed_vol_ft3
+            vol_status = "approximate"
             vol_note = "approximate (interior objects rest on surfaces)"
         else:
             vol_out = enclosed_vol_ft3
+            vol_status = "exact"
             vol_note = "exact (closed manifold)"
 
         if preview_path is not None and faces:
-            render_preview(faces, Path(preview_path), title=src.name)
+            render_preview(faces, Path(preview_path), title=src.name, defects=defects)
 
         return QAReport(
             path=str(src),
@@ -567,13 +654,164 @@ def check_model(
             outdoor=outdoor,
             errors=errors,
             warnings=warnings,
+            volume_status=vol_status,
+            defects=defects,
         )
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
 
-def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = "") -> Path:
+def diff_models(baseline: QAReport, current: QAReport) -> Dict[str, Any]:
+    """Compare two QAReports (baseline revision vs. current revision)."""
+    all_layers = sorted(set(baseline.layer_counts) | set(current.layer_counts))
+    layer_count_deltas: Dict[str, Dict[str, int]] = {}
+    added_layers: List[str] = []
+    removed_layers: List[str] = []
+    changed_count_layers: List[str] = []
+    unchanged_count_layers: List[str] = []
+
+    for lyr in all_layers:
+        b_cnt = int(baseline.layer_counts.get(lyr, 0))
+        c_cnt = int(current.layer_counts.get(lyr, 0))
+        delta = c_cnt - b_cnt
+        layer_count_deltas[lyr] = {"baseline": b_cnt, "current": c_cnt, "delta": delta}
+        if b_cnt == 0 and c_cnt > 0:
+            added_layers.append(lyr)
+        elif b_cnt > 0 and c_cnt == 0:
+            removed_layers.append(lyr)
+        elif delta != 0:
+            changed_count_layers.append(lyr)
+        else:
+            unchanged_count_layers.append(lyr)
+
+    dims_valid = (
+        baseline.units_ok
+        and current.units_ok
+        and baseline.face_count > 0
+        and current.face_count > 0
+    )
+    bbox_deltas_ft: Optional[Dict[str, float]] = None
+    if dims_valid:
+        bbox_deltas_ft = {
+            "x_min": round(float(current.bbox_ft["x"][0] - baseline.bbox_ft["x"][0]), 3),
+            "x_max": round(float(current.bbox_ft["x"][1] - baseline.bbox_ft["x"][1]), 3),
+            "y_min": round(float(current.bbox_ft["y"][0] - baseline.bbox_ft["y"][0]), 3),
+            "y_max": round(float(current.bbox_ft["y"][1] - baseline.bbox_ft["y"][1]), 3),
+            "z_min": round(float(current.bbox_ft["z"][0] - baseline.bbox_ft["z"][0]), 3),
+            "z_max": round(float(current.bbox_ft["z"][1] - baseline.bbox_ft["z"][1]), 3),
+        }
+
+    vol_delta_ft3: Optional[float] = None
+    vol_delta_pct: Optional[float] = None
+    if (
+        baseline.units_ok
+        and current.units_ok
+        and baseline.volume_status == "exact"
+        and current.volume_status == "exact"
+        and baseline.volume_ft3 is not None
+        and current.volume_ft3 is not None
+    ):
+        vol_delta_ft3 = round(float(current.volume_ft3 - baseline.volume_ft3), 1)
+        if abs(baseline.volume_ft3) > 1e-6:
+            vol_delta_pct = round(float((current.volume_ft3 - baseline.volume_ft3) / baseline.volume_ft3 * 100.0), 2)
+        vol_diff_note = "exact"
+    elif not (baseline.units_ok and current.units_ok):
+        vol_diff_note = "suppressed (invalid units on one or both models)"
+    elif baseline.volume_status == "na" or current.volume_status == "na":
+        vol_diff_note = "N/A (outdoor)"
+    elif "unreliable" in (baseline.volume_status, current.volume_status):
+        vol_diff_note = "suppressed (unreliable volume on one or both models)"
+    else:
+        vol_diff_note = "suppressed (approximate volume — interior objects rest on surfaces)"
+
+    b_status = "PASS" if baseline.passed else "FAIL"
+    c_status = "PASS" if current.passed else "FAIL"
+
+    return {
+        "baseline_path": baseline.path,
+        "current_path": current.path,
+        "status_transition": f"{b_status} -> {c_status}",
+        "face_count_delta": int(current.face_count - baseline.face_count),
+        "structural_face_count_delta": int(current.structural_face_count - baseline.structural_face_count),
+        "audience_face_count_delta": int(current.audience_face_count - baseline.audience_face_count),
+        "added_layers": added_layers,
+        "removed_layers": removed_layers,
+        "changed_count_layers": changed_count_layers,
+        "unchanged_count_layers": unchanged_count_layers,
+        "layer_count_deltas": layer_count_deltas,
+        "bbox_deltas_ft": bbox_deltas_ft,
+        "volume_delta_ft3": vol_delta_ft3,
+        "volume_delta_pct": vol_delta_pct,
+        "volume_diff_note": vol_diff_note,
+    }
+
+
+def _plot_defect_edges(
+    ax_plan,
+    ax_front,
+    ax_side,
+    ax_3d,
+    edges: Sequence[Dict[str, Any]],
+    *,
+    color: str,
+    linestyle: str,
+    marker: str,
+    label: str,
+    legend_handles: Dict[str, Any],
+    zorder: int = 100,
+) -> None:
+    """Draw highlighted defect edges on all 4 views, marking point-collapsed projections."""
+    if not edges:
+        return
+    legend_handles[label] = plt.Line2D(
+        [0],
+        [0],
+        color=color,
+        linewidth=2.4,
+        linestyle=linestyle,
+        marker=marker,
+        markersize=4.5,
+    )
+    for e in edges:
+        a = e["p0_ft"]
+        b = e["p1_ft"]
+        for ax, u0, u1, v0, v1 in (
+            (ax_plan, a[0], b[0], a[1], b[1]),
+            (ax_front, a[0], b[0], a[2], b[2]),
+            (ax_side, a[1], b[1], a[2], b[2]),
+        ):
+            if math.hypot(u1 - u0, v1 - v0) < 1e-3:
+                ax.plot([u0], [v0], color=color, marker=marker, markersize=5.5, linestyle="None", zorder=zorder)
+            else:
+                ax.plot(
+                    [u0, u1],
+                    [v0, v1],
+                    color=color,
+                    linewidth=2.4,
+                    linestyle=linestyle,
+                    marker=marker,
+                    markersize=3.5,
+                    zorder=zorder,
+                )
+        ax_3d.plot(
+            [a[0], b[0]],
+            [a[1], b[1]],
+            [a[2], b[2]],
+            color=color,
+            linewidth=2.2,
+            linestyle=linestyle,
+            zorder=zorder,
+        )
+
+
+def render_preview(
+    faces: Sequence[ExtractedFace],
+    out_path: Path,
+    title: str = "",
+    *,
+    defects: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Path:
     """Render a 4-view PNG preview (Plan, Front Elevation, Side Section, 3D Isometric)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(14, 10), dpi=140)
@@ -584,7 +822,7 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
     ax_side = fig.add_subplot(2, 2, 3)
     ax_3d = fig.add_subplot(2, 2, 4, projection="3d")
 
-    legend_handles = {}
+    legend_handles: Dict[str, Any] = {}
 
     for f in faces:
         pts_ft = np.asarray(f.vertices, dtype=float) / 12.0
@@ -616,6 +854,35 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
 
         poly3d = Poly3DCollection(tris_3d, facecolors=col, edgecolors="#222222", linewidths=0.25, alpha=alpha)
         ax_3d.add_collection3d(poly3d)
+
+    if defects:
+        overlay_zorder = len(faces) + 100
+        _plot_defect_edges(
+            ax_plan,
+            ax_front,
+            ax_side,
+            ax_3d,
+            defects.get("open_edges", []),
+            color="#FF1E00",
+            linestyle="--",
+            marker="o",
+            label="DEFECT: OPEN EDGE",
+            legend_handles=legend_handles,
+            zorder=overlay_zorder,
+        )
+        _plot_defect_edges(
+            ax_plan,
+            ax_front,
+            ax_side,
+            ax_3d,
+            list(defects.get("flipped_edges", [])) + list(defects.get("non_manifold_edges", [])),
+            color="#111111",
+            linestyle=":",
+            marker="x",
+            label="DEFECT: FLIPPED / NON-MANIFOLD",
+            legend_handles=legend_handles,
+            zorder=overlay_zorder + 1,
+        )
 
     for ax, ttl, xl, yl in (
         (ax_plan, "Plan (Top: X vs Y, Stage +Y)", "X (ft)", "Y (ft)"),
@@ -660,6 +927,93 @@ def render_preview(faces: Sequence[ExtractedFace], out_path: Path, title: str = 
     return out_path
 
 
+def _fmt_pt(pt: Sequence[float]) -> str:
+    return f"({pt[0]:.2f}, {pt[1]:.2f}, {pt[2]:.2f})"
+
+
+def _print_defects(defects: Dict[str, List[Dict[str, Any]]], max_items: int = 10) -> None:
+    specs = (
+        (
+            "non_planar",
+            "Non-planar faces",
+            lambda d: f"face #{d['face_index']} [{d['layer']}] err={d['max_err_in']:.3f} in at {_fmt_pt(d['worst_vertex_ft'])} ft",
+        ),
+        (
+            "overlaps",
+            "Coplanar overlaps",
+            lambda d: f"faces #{d['face_indices'][0]}/#{d['face_indices'][1]} [{'/'.join(d['layers'])}] {d['area_ft2']:.2f} ft^2 at {_fmt_pt(d['point_ft'])} ft",
+        ),
+        (
+            "open_edges",
+            "Open edges",
+            lambda d: f"[{d['layer']}] {_fmt_pt(d['p0_ft'])} -> {_fmt_pt(d['p1_ft'])} ft (len {d['length_ft']:.2f} ft)",
+        ),
+        (
+            "flipped_edges",
+            "Flipped edges",
+            lambda d: f"[{'/'.join(d['layers'])}] {_fmt_pt(d['p0_ft'])} -> {_fmt_pt(d['p1_ft'])} ft (len {d['length_ft']:.2f} ft)",
+        ),
+        (
+            "non_manifold_edges",
+            "Non-manifold edges",
+            lambda d: f"[{'/'.join(d['layers'])}] ({d['face_count']} faces) {_fmt_pt(d['p0_ft'])} -> {_fmt_pt(d['p1_ft'])} ft",
+        ),
+    )
+
+    sections: List[Tuple[str, List[str]]] = []
+    for key, title, fmt in specs:
+        items = defects.get(key) or []
+        if not items:
+            continue
+        lines = [fmt(item) for item in items[:max_items]]
+        if len(items) > max_items:
+            lines.append(f"... and {len(items) - max_items} more (use --json for full list)")
+        sections.append((title, lines))
+
+    if not sections:
+        return
+
+    print("Defect locations (ft):")
+    for title, lines in sections:
+        print(f"  {title}:")
+        for ln in lines:
+            print(f"    - {ln}")
+
+
+def _print_diff(diff: Dict[str, Any]) -> None:
+    print("=== Revision Diff ===")
+    print(f"Baseline:   {diff['baseline_path']}")
+    print(f"QA status:  {diff['status_transition']}")
+    print(
+        f"Faces:      {diff['face_count_delta']:+d} total "
+        f"({diff['structural_face_count_delta']:+d} structural, {diff['audience_face_count_delta']:+d} audience)"
+    )
+    if diff["bbox_deltas_ft"] is not None:
+        bd = diff["bbox_deltas_ft"]
+        print(
+            f"Extents Δ:  X [{bd['x_min']:+.2f}, {bd['x_max']:+.2f}] ft | "
+            f"Y [{bd['y_min']:+.2f}, {bd['y_max']:+.2f}] ft | "
+            f"Z [{bd['z_min']:+.2f}, {bd['z_max']:+.2f}] ft"
+        )
+    else:
+        print("Extents Δ:  suppressed (empty model or invalid units)")
+    if diff["volume_delta_ft3"] is not None:
+        pct = f" ({diff['volume_delta_pct']:+.2f}%)" if diff["volume_delta_pct"] is not None else ""
+        print(f"Volume Δ:   {diff['volume_delta_ft3']:+,.1f} ft^3{pct}")
+    else:
+        print(f"Volume Δ:   {diff['volume_diff_note']}")
+    print("Layer counts (count-only):")
+    for lyr, info in diff["layer_count_deltas"].items():
+        tag = ""
+        if lyr in diff["added_layers"]:
+            tag = " [ADDED]"
+        elif lyr in diff["removed_layers"]:
+            tag = " [REMOVED]"
+        elif info["delta"] == 0:
+            tag = " [unchanged count]"
+        print(f"  - {lyr}: {info['baseline']} -> {info['current']} ({info['delta']:+d}){tag}")
+
+
 def _print_report(report: QAReport) -> None:
     status = "PASS" if report.passed else "FAIL"
     print(f"=== EASE Model QA: {status} ===")
@@ -697,6 +1051,7 @@ def _print_report(report: QAReport) -> None:
         print("Errors:")
         for e in report.errors:
             print(f"  [ERROR] {e}")
+    _print_defects(report.defects)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -705,10 +1060,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--preview", help="Output path for 4-view preview PNG (default: <model>_preview.png unless --json)")
     parser.add_argument("--no-preview", action="store_true", help="Skip rendering the preview PNG")
     parser.add_argument("--outdoor", action="store_true", help="Allow open shell (for outdoor venues/stadiums)")
+    parser.add_argument("--diff", metavar="BASELINE", help="Compare against a baseline .dxf or .dwg revision")
     parser.add_argument("--json", action="store_true", help="Print QA report as JSON")
     args = parser.parse_args(argv)
 
     model_path = Path(args.model)
+    baseline_path: Optional[Path] = None
+    if args.diff:
+        baseline_path = Path(args.diff)
+        if not baseline_path.is_file():
+            parser.error(f"--diff baseline file not found: {baseline_path}")
+
     if args.no_preview or (args.json and not args.preview):
         preview = None
     elif args.preview:
@@ -717,36 +1079,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         preview = model_path.with_name(model_path.stem + "_preview.png")
 
     report = check_model(model_path, outdoor=args.outdoor, preview_path=preview)
+    diff_result: Optional[Dict[str, Any]] = None
+    if baseline_path is not None:
+        baseline_report = check_model(baseline_path, outdoor=args.outdoor, preview_path=None)
+        diff_result = diff_models(baseline_report, report)
+
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "passed": report.passed,
-                    "path": report.path,
-                    "units_code": report.units_code,
-                    "face_count": report.face_count,
-                    "structural_face_count": report.structural_face_count,
-                    "audience_face_count": report.audience_face_count,
-                    "three_d_face_count": report.three_d_face_count,
-                    "layer_counts": report.layer_counts,
-                    "bbox_ft": report.bbox_ft,
-                    "non_planar_faces": report.non_planar_faces,
-                    "overlapping_faces": report.overlapping_faces,
-                    "open_edges": report.open_edges,
-                    "resting_contact_edges": report.resting_contact_edges,
-                    "non_manifold_edges": report.non_manifold_edges,
-                    "flipped_edges": report.flipped_edges,
-                    "inverted_shell": report.inverted_shell,
-                    "volume_ft3": report.volume_ft3,
-                    "volume_note": report.volume_note,
-                    "errors": report.errors,
-                    "warnings": report.warnings,
-                },
-                indent=2,
-            )
-        )
+        payload: Dict[str, Any] = {
+            "passed": report.passed,
+            "path": report.path,
+            "units_code": report.units_code,
+            "face_count": report.face_count,
+            "structural_face_count": report.structural_face_count,
+            "audience_face_count": report.audience_face_count,
+            "three_d_face_count": report.three_d_face_count,
+            "layer_counts": report.layer_counts,
+            "bbox_ft": report.bbox_ft,
+            "non_planar_faces": report.non_planar_faces,
+            "overlapping_faces": report.overlapping_faces,
+            "open_edges": report.open_edges,
+            "resting_contact_edges": report.resting_contact_edges,
+            "non_manifold_edges": report.non_manifold_edges,
+            "flipped_edges": report.flipped_edges,
+            "inverted_shell": report.inverted_shell,
+            "volume_ft3": report.volume_ft3,
+            "volume_status": report.volume_status,
+            "volume_note": report.volume_note,
+            "errors": report.errors,
+            "warnings": report.warnings,
+            "defects": report.defects,
+        }
+        if diff_result is not None:
+            payload["diff"] = diff_result
+        print(json.dumps(payload, indent=2))
     else:
         _print_report(report)
+        if diff_result is not None:
+            _print_diff(diff_result)
         if preview is not None and preview.is_file():
             print(f"Preview:    {preview}")
 
